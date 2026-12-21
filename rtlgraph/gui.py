@@ -633,7 +633,10 @@ class App(object):
         d = self.design
         for u in d.tops():
             iid = u.name
-            tv.insert("", "end", iid=iid, text=u.name, values=(u.kind,), open=False)
+            why = d.top_reasons.get(u.name)
+            tv.insert("", "end", iid=iid, text=u.name,
+                      values=(u.kind + ("  (not under any top: %s)" % why if why else ""),),
+                      open=False, tags=("unres",) if why else ())
             self.tree_nodes[iid] = (u.name, [(u.name, u.name)])
             if u.instances:
                 tv.insert(iid, "end", iid=iid + "/__dummy__", text="...")

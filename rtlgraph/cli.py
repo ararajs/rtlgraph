@@ -212,12 +212,13 @@ def main(argv=None):
     rc = 0
     if opts.tree is not None:
         tops = [opts.tree] if opts.tree else [u.name for u in d.tops()]
+        reasons = getattr(d, "top_reasons", {}) if not opts.tree else {}
         for t in tops:
             if t not in d.units:
                 print("no such module: %s" % t)
                 rc = 1
                 continue
-            print(t)
+            print(t + ("   [not under any top module: %s]" % reasons[t] if t in reasons else ""))
             _print_tree(d, t)
     if opts.ports:
         rc |= _print_ports(d, opts.ports)

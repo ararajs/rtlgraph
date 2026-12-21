@@ -643,10 +643,51 @@ class Design(object):
         return u.kind
 
     def tops(self):
-        tops = [u for u in self.units.values()
-                if u.kind in ("module", "program") and u.name not in self.parents]
-        tops.sort(key=lambda u: (-len(u.instances), u.name))
-        return tops
+        """Starting points for the hierarchy: modules nothing instantiates, plus a
+        module for every part of the design those can't reach (a module that
+        instantiates itself, modules that instantiate each other in a loop, or
+        modules only used inside an interface or checker).  Why an extra one was
+        added is in ``top_reasons``."""
+        units = self.units
+        roots = [u for u in units.values()
+                 if u.kind in ("module", "program") and u.name not in self.parents]
+        roots.sort(key=lambda u: (-len(u.instances), u.name))
+        reach = set()
+
+        def mark(name):
+            stack = [name]
+            while stack:
+                n = stack.pop()
+                if n in reach:
+                    continue
+                reach.add(n)
+                u = units.get(n)
+                if u is not None:
+                    stack.extend(i.type_name for i in u.instances if i.type_name in units)
+
+        for u in roots:
+            mark(u.name)
+        self.top_reasons = {}
+        rest = [u for u in units.values()
+                if u.kind in ("module", "program") and u.name not in reach]
+        rest.sort(key=lambda u: (-len(u.instances), u.name))
+        for u in rest:
+            if u.name in reach:
+                continue
+            parents = sorted(self.parents.get(u.name, ()))
+            kinds = dict((p, units[p].kind) for p in parents if p in units)
+            if u.name in parents:
+                why = "it instantiates itself"
+            elif parents and all(k in ("interface", "checker") for k in kinds.values()):
+                why = "only instantiated inside %s %s" % (
+                    "/".join(sorted(set(kinds.values()))), ", ".join(parents))
+            else:
+                why = "instantiated by %s, which no top module reaches (a loop of instances)" % (
+                    ", ".join(parents[:4]) + (" ..." if len(parents) > 4 else ""))
+            self.top_reasons[u.name] = why
+            roots.append(u)
+            mark(u.name)
+        return roots
 
     def lookup_typedef(self, dtype, unit=None):
         name = dtype.strip()

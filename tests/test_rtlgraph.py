@@ -509,6 +509,32 @@ class OrderTests(unittest.TestCase):
             for l in links:
                 self.unlink_dir(l)
 
+    def test_unreachable_parts_get_their_own_root(self):
+        top = self.write("t.sv", """module top; endmodule
+module rec #(parameter N = 2) ();
+  if (N > 0) begin : g
+    rec #(N - 1) u_r ();
+  end
+  b u_b ();
+endmodule
+module b; a u_a (); endmodule
+module a; endmodule
+module x; y u_y (); endmodule
+module y; x u_x (); c u_c (); endmodule
+module c; endmodule
+interface my_if; d u_d (); endinterface
+module d; endmodule
+""")
+        d = self.build([top])
+        names = [u.name for u in d.tops()]
+        self.assertEqual(names[0], "top")
+        self.assertEqual(sorted(names[1:]), ["d", "rec", "y"])      # one root per unreached part
+        self.assertIn("instantiates itself", d.top_reasons["rec"])
+        self.assertIn("loop", d.top_reasons["y"])
+        self.assertIn("interface my_if", d.top_reasons["d"])
+        self.assertNotIn("a", names)                                 # reached through rec -> b
+        self.assertNotIn("x", names)                                 # reached through y
+
     def test_undefined_module_flagged(self):
         top = self.write("top.sv", "module top;\n  ghost u_g ();\nendmodule\n")
         d = self.build([top])
