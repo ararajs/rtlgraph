@@ -1,0 +1,511 @@
+"""Design database: parses a set of files, links units, answers queries."""
+
+import hashlib
+import os
+import pickle
+import time
+import traceback
+
+from .expr import dim_size, evaluate
+from .filelist import SourceSet
+from .lexer import lex_file
+from .parser import GATES, parse_tokens
+from .preproc import Macro, NOT_FORCED, Preprocessor, macro_key
+
+BUILTIN_WIDTH = {
+    "logic": 1, "reg": 1, "bit": 1, "wire": 1, "tri": 1, "wand": 1, "wor": 1, "uwire": 1,
+    "tri0": 1, "tri1": 1, "supply0": 1, "supply1": 1, "triand": 1, "trior": 1,
+    "trireg": 1, "byte": 8, "shortint": 16, "int": 32, "longint": 64, "integer": 32,
+    "time": 64, "real": 64, "realtime": 64, "shortreal": 32, "": 1,
+}
+
+_TYPE_WORDS = frozenset(("signed", "unsigned", "var", "const", "packed"))
+
+
+def split_type_dims(text):
+    """'logic [3:0][1:0]' -> ('logic', ['[3:0]', '[1:0]'])"""
+    core = []
+    dims = []
+    depth = 0
+    cur = ""
+    for c in text:
+        if c == "[":
+            if depth == 0:
+                cur = ""
+            depth += 1
+        if depth:
+            cur += c
+        else:
+            core.append(c)
+        if c == "]":
+            depth -= 1
+            if depth == 0:
+                dims.append(cur)
+    return "".join(core).strip(), dims
+
+
+class FileEntry(object):
+    __slots__ = ("path", "mtime", "size", "deps", "effects", "includes", "units",
+                 "unit_typedefs", "warnings", "tested", "defined", "guards", "seconds")
+
+
+CACHE_VERSION = 5
+
+
+def default_cache_dir():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "rtlgraph")
+
+
+class Design(object):
+    def __init__(self, src=None, cache_dir=None):
+        self.src = src or SourceSet()
+        self.cache_dir = cache_dir   # None: no disk cache
+        self.forced = {}          # name -> value text (forced define) or None (forced undef)
+        self.cache = {}           # path -> FileEntry
+        self.include_cache = {}
+        self.final_macros = {}
+        self.units = {}           # name -> Unit (module/interface/program/udp/checker)
+        self.packages = {}
+        self.unit_typedefs = []
+        self.files = []           # parsed file order
+        self.warnings = []
+        self.parents = {}         # unit name -> set of parent unit names
+        self.duplicates = {}
+        self.stats = {}
+
+    # -- disk cache ---------------------------------------------------------------
+    def _cache_path(self):
+        if not self.cache_dir:
+            return None
+        h = hashlib.sha1()
+        for f in self.src.files + self.src.libfiles + self.src.incdirs + self.src.libdirs:
+            h.update(f.encode("utf-8", "replace") + b"\0")
+        return os.path.join(self.cache_dir, "parse_%s.pickle" % h.hexdigest()[:20])
+
+    def load_disk_cache(self):
+        p = self._cache_path()
+        if not p or not os.path.isfile(p):
+            return False
+        try:
+            with open(p, "rb") as f:
+                data = pickle.load(f)
+            if data.get("version") != CACHE_VERSION:
+                return False
+            self.cache.update(data["entries"])
+            return True
+        except Exception:
+            return False
+
+    def save_disk_cache(self):
+        p = self._cache_path()
+        if not p:
+            return
+        try:
+            if not os.path.isdir(self.cache_dir):
+                os.makedirs(self.cache_dir)
+            tmp = p + ".tmp%d" % os.getpid()
+            with open(tmp, "wb") as f:
+                pickle.dump({"version": CACHE_VERSION, "entries": self.cache}, f,
+                            protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(tmp, p)
+        except Exception:
+            pass
+
+    # -- building ---------------------------------------------------------------
+    def initial_macros(self):
+        m = {}
+        for k, v in self.src.defines.items():
+            m[k] = Macro(None, v, "<command line>", 0)
+        for k, v in self.forced.items():
+            if v is None:
+                m.pop(k, None)
+            else:
+                m[k] = Macro(None, v, "<forced>", 0)
+        return m
+
+    def _entry_valid(self, e, st, macros):
+        if e.mtime != st.st_mtime or e.size != st.st_size:
+            return False
+        for p, (mt, sz) in e.includes.items():
+            try:
+                s2 = os.stat(p)
+            except OSError:
+                return False
+            if s2.st_mtime != mt or s2.st_size != sz:
+                return False
+        forced = self.forced
+        for name, val in e.deps.items():
+            if name.startswith("!"):
+                if forced.get(name[1:], NOT_FORCED) != val:
+                    return False
+            elif macro_key(macros.get(name)) != val:
+                return False
+        return True
+
+    def _parse_one(self, path, macros):
+        try:
+            st = os.stat(path)
+        except OSError:
+            self.warnings.append((path, 0, "cannot open file"))
+            return None, False
+        e = self.cache.get(path)
+        if e is not None and self._entry_valid(e, st, macros):
+            for name, m in e.effects.items():
+                if m is None:
+                    macros.pop(name, None)
+                else:
+                    macros[name] = m
+            return e, True
+        t0 = time.time()
+        e = FileEntry()
+        e.path = path
+        e.mtime = st.st_mtime
+        e.size = st.st_size
+        pp = Preprocessor(macros, self.forced, self.src.incdirs, self.include_cache)
+        try:
+            info = {}
+            toks = lex_file(path, info)
+            if info["directives"]:
+                res = pp.run(path, toks)
+            else:
+                res = pp.passthrough(path, toks)
+            del toks
+            units, utd, pw = parse_tokens(res.tokens, res.ctxs)
+            e.warnings = list(res.warnings) + list(pw)
+        except Exception as ex:  # keep going on parser bugs
+            units, utd = [], []
+            res = pp.res
+            e.warnings = [(path, 0, "parser error: %s" % ex)]
+            traceback.print_exc()
+        e.deps = res.deps
+        e.effects = res.effects
+        e.includes = res.includes
+        e.tested = res.tested
+        e.defined = res.defined
+        e.guards = res.guards
+        e.units = units
+        e.unit_typedefs = utd
+        e.seconds = time.time() - t0
+        self.cache[path] = e
+        return e, False
+
+    def build(self, progress=None):
+        """Parse everything (re-using cached results where valid) and link."""
+        t0 = time.time()
+        if not self.cache and self.cache_dir:
+            if progress is not None:
+                progress(0, 1, "loading cache")
+            self.load_disk_cache()
+        macros = self.initial_macros()
+        self.warnings = [(None, 0, w) for w in self.src.warnings]
+        files = list(self.src.files) + [f for f in self.src.libfiles if f not in self.src.files]
+        self.files = []
+        reused = 0
+        total = len(files)
+        entries = []
+        idx = 0
+        while idx < len(files):
+            path = files[idx]
+            if progress is not None:
+                progress(idx, total, path)
+            e, hit = self._parse_one(path, macros)
+            idx += 1
+            if e is None:
+                continue
+            reused += hit
+            entries.append(e)
+            self.files.append(path)
+            if idx == len(files) and self.src.libdirs:
+                extra = self._library_lookup(entries, set(files))
+                files.extend(extra)
+                total = len(files)
+        self.final_macros = macros
+        self.entries = entries
+        self.link()
+        live = set(files)
+        for p in list(self.cache):
+            if p not in live:
+                del self.cache[p]
+        if reused < len(entries):
+            self.save_disk_cache()
+        self.stats = {"files": len(entries), "reused": reused,
+                      "seconds": time.time() - t0, "units": len(self.units),
+                      "packages": len(self.packages)}
+        if progress is not None:
+            progress(total, total, "")
+        return self.stats
+
+    def _library_lookup(self, entries, known):
+        defined = set()
+        wanted = set()
+        for e in entries:
+            for u in e.units:
+                defined.add(u.name)
+        for e in entries:
+            for u in e.units:
+                for inst in u.instances:
+                    if inst.type_name not in defined and inst.type_name not in GATES:
+                        wanted.add(inst.type_name)
+        extra = []
+        for name in sorted(wanted):
+            for d in self.src.libdirs:
+                for ext in self.src.libext:
+                    p = os.path.normpath(os.path.join(d, name + ext))
+                    if p not in known and os.path.isfile(p):
+                        extra.append(p)
+                        known.add(p)
+                        break
+                else:
+                    continue
+                break
+        return extra
+
+    # -- linking ---------------------------------------------------------------
+    def link(self):
+        self.units = {}
+        self.packages = {}
+        self.unit_typedefs = []
+        self.duplicates = {}
+        for e in self.entries:
+            self.warnings.extend(e.warnings)
+            self.unit_typedefs.extend(e.unit_typedefs)
+            for u in e.units:
+                store = self.packages if u.kind == "package" else self.units
+                if u.name in store:
+                    self.duplicates.setdefault(u.name, []).append(u)
+                    self.warnings.append((u.file, u.line, "duplicate %s %s (first in %s)" % (
+                        u.kind, u.name, store[u.name].file)))
+                    continue
+                store[u.name] = u
+        interfaces = set(n for n, u in self.units.items() if u.kind == "interface")
+        self.parents = {}
+        for u in self.units.values():
+            for p in u.ports:
+                if p.dtype in interfaces and not p.is_interface:
+                    p.is_interface = True
+                    p.direction = None
+                elif p.direction is None and not p.is_interface and p.dtype \
+                        and self.lookup_typedef(p.dtype, u) is None and not p.packed:
+                    # untyped/unknown: most likely an interface defined elsewhere
+                    p.is_interface = True
+            for inst in u.instances:
+                self.parents.setdefault(inst.type_name, set()).add(u.name)
+
+    # -- queries ---------------------------------------------------------------
+    def unit(self, name):
+        return self.units.get(name) or self.packages.get(name)
+
+    def inst_kind(self, inst):
+        if inst.is_gate or inst.type_name in GATES:
+            return "gate"
+        u = self.units.get(inst.type_name)
+        if u is None:
+            return "unresolved"
+        return u.kind
+
+    def tops(self):
+        tops = [u for u in self.units.values()
+                if u.kind in ("module", "program") and u.name not in self.parents]
+        tops.sort(key=lambda u: (-len(u.instances), u.name))
+        return tops
+
+    def lookup_typedef(self, dtype, unit=None):
+        name = dtype.strip()
+        for w in _TYPE_WORDS:
+            if name.startswith(w + " "):
+                name = name[len(w) + 1:]
+        name = name.split()[0] if name else ""
+        if not name or name in BUILTIN_WIDTH:
+            return None
+        if "::" in name:
+            pkg, _, tn = name.rpartition("::")
+            pu = self.packages.get(pkg)
+            if pu is not None:
+                for t in pu.typedefs:
+                    if t.name == tn:
+                        return t
+            return None
+        if unit is not None:
+            for t in unit.typedefs:
+                if t.name == name:
+                    return t
+            for pkg in unit.imports:
+                pu = self.packages.get(pkg)
+                if pu is not None:
+                    for t in pu.typedefs:
+                        if t.name == name:
+                            return t
+        for t in self.unit_typedefs:
+            if t.name == name:
+                return t
+        for pu in self.packages.values():
+            for t in pu.typedefs:
+                if t.name == name:
+                    return t
+        return None
+
+    def package_env(self, pkg_name, _seen=None):
+        pu = self.packages.get(pkg_name)
+        env = {}
+        if pu is None:
+            return env
+        _seen = _seen or set()
+        if pkg_name in _seen:
+            return env
+        _seen.add(pkg_name)
+        for imp in pu.imports:
+            env.update(self.package_env(imp, _seen))
+        for p in pu.params:
+            v = evaluate(p.value, env)
+            if v is not None:
+                env[p.name] = v
+        # enum items are constants too
+        for t in pu.typedefs:
+            if t.kind == "enum":
+                nxt = 0
+                for it in t.items:
+                    nm, _, val = it.partition("=")
+                    if val.strip():
+                        vv = evaluate(val, env)
+                        nxt = vv if vv is not None else nxt
+                    env[nm.strip()] = nxt
+                    nxt = (nxt or 0) + 1
+        return env
+
+    def param_env(self, unit, overrides=None, parent_env=None):
+        """Evaluate a unit's parameters; ``overrides`` are an instance's #( )."""
+        env = {}
+        for imp in unit.imports:
+            env.update(self.package_env(imp))
+        over = {}
+        if overrides:
+            plain = [p for p in unit.params if not p.local]
+            pos = 0
+            for name, text in overrides:
+                if name is None:
+                    if pos < len(plain):
+                        over[plain[pos].name] = text
+                    pos += 1
+                else:
+                    over[name] = text
+        for p in unit.params:
+            text = over[p.name] if (p.name in over and not p.local) else p.value
+            if p.is_type:
+                # type parameters are kept as text under a private key
+                env["__type__" + p.name] = text
+                continue
+            if p.name in over and not p.local:
+                v = evaluate(text, parent_env or {})
+                if v is None:
+                    v = evaluate(text, env)
+            else:
+                v = evaluate(text, env)
+            if v is not None:
+                env[p.name] = v
+        return env
+
+    def type_width(self, dtype, packed, unit, env, depth=0):
+        """Total bit width of a type, or None if unknown."""
+        if depth > 16:
+            return None
+        base = 1
+        name = dtype.strip()
+        words = [w for w in name.split() if w not in _TYPE_WORDS]
+        core = words[0] if words else ""
+        if core in BUILTIN_WIDTH:
+            base = BUILTIN_WIDTH[core]
+        elif ("__type__" + core) in env:
+            tcore, tdims = split_type_dims(env["__type__" + core])
+            if tcore == core:
+                return None
+            base = self.type_width(tcore, tdims, unit, env, depth + 1)
+            if base is None:
+                return None
+        else:
+            td = self.lookup_typedef(core, unit)
+            if td is None:
+                return None
+            base = self.typedef_width(td, depth + 1)
+            if base is None:
+                return None
+        for d in packed:
+            sz = dim_size(d, env)
+            if sz is None:
+                return None
+            base *= int(sz)
+        return base
+
+    def typedef_env(self, td):
+        if td.scope in self.packages:
+            return self.package_env(td.scope), self.packages[td.scope]
+        u = self.units.get(td.scope)
+        if u is not None:
+            return self.param_env(u), u
+        return {}, None
+
+    def typedef_width(self, td, depth=0):
+        env, scope_unit = self.typedef_env(td)
+        if td.kind in ("enum", "alias"):
+            core, dims = split_type_dims(td.base)
+            return self.type_width(core, dims, scope_unit, env, depth + 1)
+        total = 0
+        widths = []
+        for (dt, packed, name, unpacked) in td.members:
+            w = self.type_width(dt, packed, scope_unit, env, depth + 1)
+            if w is None:
+                return None
+            for d in unpacked:
+                sz = dim_size(d, env)
+                if sz is None:
+                    return None
+                w *= int(sz)
+            widths.append(w)
+        if td.kind == "union":
+            return max(widths) if widths else 0
+        total = sum(widths)
+        return total
+
+    def port_width(self, unit, port, env):
+        if port.is_interface:
+            return None
+        w = self.type_width(port.dtype, port.packed, unit, env)
+        return w
+
+    def struct_members(self, dtype, unit):
+        """Members of a struct/union type as (dtype, packed, name, unpacked), else None."""
+        td = self.lookup_typedef(dtype, unit)
+        seen = 0
+        while td is not None and td.kind == "alias" and seen < 8:
+            td = self.lookup_typedef(td.base, unit)
+            seen += 1
+        if td is None or td.kind not in ("struct", "union"):
+            return None
+        return td
+
+    def defines_table(self):
+        """All macros the design tests or defines, for the Defines tab."""
+        rows = {}
+        guards = set()
+        for e in self.entries:
+            guards |= e.guards
+            for name, locs in e.tested.items():
+                r = rows.setdefault(name, {"name": name, "tested": [], "defined": []})
+                r["tested"].extend(locs)
+            for name, locs in e.defined.items():
+                r = rows.setdefault(name, {"name": name, "tested": [], "defined": []})
+                r["defined"].extend(locs)
+        for name in list(self.src.defines) + list(self.forced):
+            rows.setdefault(name, {"name": name, "tested": [], "defined": []})
+        out = []
+        for name, r in rows.items():
+            m = self.final_macros.get(name)
+            r["guard"] = name in guards
+            r["state"] = "defined" if m is not None else "undefined"
+            r["value"] = m.body if m is not None else ""
+            r["params"] = m.params if m is not None else None
+            r["forced"] = name in self.forced
+            r["cmdline"] = name in self.src.defines
+            out.append(r)
+        out.sort(key=lambda r: (r["guard"], not r["tested"], r["name"].lower()))
+        return out

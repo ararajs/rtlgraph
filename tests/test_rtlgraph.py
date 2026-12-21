@@ -1,0 +1,290 @@
+"""Unit tests (stdlib unittest).  Run:  python -m unittest discover -s tests"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+from rtlgraph.expr import evaluate, dim_size  # noqa: E402
+from rtlgraph.filelist import parse_args  # noqa: E402
+from rtlgraph.generate import GENERATORS, Generator  # noqa: E402
+from rtlgraph.lexer import lex  # noqa: E402
+from rtlgraph.preproc import Preprocessor  # noqa: E402
+from rtlgraph.project import Design  # noqa: E402
+from rtlgraph.view import instance_pins, nets_of  # noqa: E402
+
+EXAMPLES = os.path.join(ROOT, "examples")
+TRICKY = os.path.join(HERE, "data", "tricky.sv")
+
+
+def design(args, forced=None):
+    d = Design(parse_args(args, base=EXAMPLES))
+    if forced:
+        d.forced.update(forced)
+    d.build()
+    return d
+
+
+def preprocess(text, defines=None, forced=None):
+    macros = {}
+    pp = Preprocessor(macros, forced or {}, [], {})
+    return pp.run("mem.sv", lex(text)), macros
+
+
+class LexerTests(unittest.TestCase):
+    def test_tokens_and_lines(self):
+        toks = lex("module m; // c\n/* a\nb */ wire [7:0] x = 8'hFF; endmodule")
+        kinds = [(k, s) for k, s, _ in toks]
+        self.assertIn(("num", "8'hFF"), kinds)
+        self.assertEqual(toks[-1][2], 3)  # endmodule on line 3
+
+    def test_attributes_dropped_but_star_kept(self):
+        toks = [s for _, s, _ in lex("(* keep *) always @(*) x = 1;")]
+        self.assertNotIn("keep", toks)
+        self.assertEqual(toks[:5], ["always", "@", "(", "*", ")"])
+
+    def test_escaped_identifier(self):
+        toks = lex(r"CELL \u_reg[0]  (.A(\n[3] ));")
+        self.assertEqual(toks[1], ("id", r"\u_reg[0]", 1))
+
+
+class PreprocTests(unittest.TestCase):
+    def test_ifdef_elsif_else(self):
+        src = "`define B\n`ifdef A a `elsif B b `else c `endif"
+        res, _ = preprocess(src)
+        self.assertEqual([t[1] for t in res.tokens], ["b"])
+        self.assertEqual(res.ctxs[res.tokens[0][3]][1], "!A && B")
+
+    def test_macro_args_paste_and_default(self):
+        src = "`define M(t, n=x) t u_``n (.a(n));\n`M(cell, q)\n`M(cell2,)"
+        res, _ = preprocess(src)
+        text = " ".join(t[1] for t in res.tokens)
+        self.assertIn("cell u_q ( . a ( q ) ) ;", text)
+        self.assertIn("cell2 u_x", text)
+
+    def test_forced_overrides_source(self):
+        res, macros = preprocess("`define A\n`ifdef A yes `else no `endif", forced={"A": None})
+        self.assertEqual([t[1] for t in res.tokens], ["no"])
+        self.assertNotIn("A", macros)
+
+    def test_sv2023_ifdef_expression(self):
+        res, _ = preprocess("`define A\n`ifdef (A && !B) ok `endif")
+        self.assertEqual([t[1] for t in res.tokens], ["ok"])
+
+
+class ExampleDesignTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.d = design(["-f", "files.f"])
+
+    def test_no_warnings_and_top(self):
+        self.assertEqual(self.d.warnings, [])
+        self.assertEqual([u.name for u in self.d.tops()], ["soc_top"])
+
+    def test_ports_widths_and_struct(self):
+        d = self.d
+        u = d.units["soc_top"]
+        env = d.param_env(u)
+        widths = dict((p.name, d.port_width(u, p, env)) for p in u.ports)
+        self.assertEqual(widths["req"], 50)   # 2 + 16 + 32
+        self.assertEqual(widths["rsp"], 33)
+        self.assertEqual(widths["din"], 32)
+        self.assertEqual(u.port("dbg_trig").cond, "HAS_DEBUG")
+
+    def test_interface_ports_and_kinds(self):
+        d = self.d
+        bus = d.units["req_engine"].port("bus")
+        self.assertTrue(bus.is_interface)
+        self.assertEqual((bus.dtype, bus.modport), ("simple_bus_if", "master"))
+        kinds = dict((i.name, d.inst_kind(i)) for i in d.units["soc_top"].instances)
+        self.assertEqual(kinds["u_bus"], "interface")
+        self.assertEqual(kinds["u_and"], "gate")
+        self.assertEqual(kinds["u_mux"], "udp")
+        self.assertEqual(d.units["simple_bus_if"].modports["slave"][-2], ("output", "ready"))
+
+    def test_instance_params_and_pins(self):
+        d = self.d
+        top = d.units["soc_top"]
+        fifo = [i for i in top.instances if i.name == "u_fifo"][0]
+        child, kind, pins = instance_pins(d, fifo, d.param_env(top))
+        pw = dict((p.name, p.width) for p in pins)
+        self.assertEqual(pw["wdata"], 32)     # WIDTH overridden to `DATA_W
+        self.assertEqual(pw["count"], 6)      # $clog2(32)+1
+        self.assertEqual(dict((p.name, p.expr) for p in pins)["pop"], "!empty")
+
+    def test_non_ansi(self):
+        u = self.d.units["legacy_sync"]
+        self.assertFalse(u.ansi)
+        self.assertEqual([(p.direction, p.name) for p in u.ports],
+                         [("input", "clk"), ("input", "d"), ("output", "q"), ("output", "q_n")])
+
+    def test_define_toggle_reparses_only_dependent_files(self):
+        d = design(["-f", "files.f"])
+        d.forced["HAS_DEBUG"] = None
+        stats = d.build()
+        self.assertIsNone(d.units["soc_top"].port("dbg_trig"))
+        self.assertNotIn("u_dbg", [i.name for i in d.units["soc_top"].instances])
+        self.assertGreaterEqual(stats["reused"], 5)
+        d.forced.pop("HAS_DEBUG")
+        d.build()
+        self.assertIsNotNone(d.units["soc_top"].port("dbg_trig"))
+
+    def test_internal_logic(self):
+        d = self.d
+        fifo = d.units["sync_fifo"].logic
+        ff = [l for l in fifo if l.kind == "ff"][0]
+        self.assertEqual(set(ff.writes), {"wp", "rp", "count", "mem"})
+        self.assertEqual(ff.clocks, ("clk", "rst_n"))
+        self.assertIn("wdata", ff.reads)
+        rd = [l for l in fifo if l.writes == ("rdata",)][0]
+        self.assertEqual((rd.kind, rd.sel), ("pass", ("rp",)))   # drawn as a mux cloud
+        kinds = sorted(l.kind for l in d.units["req_engine"].logic)
+        self.assertEqual(kinds, ["const", "ff", "pass", "pass", "pass", "pass"])
+        top = dict((l.label, l) for l in d.units["soc_top"].logic)
+        self.assertEqual(top["p_din_q"].writes, ("din_q",))
+        self.assertEqual(top["assign"].reads, ("full", "empty"))
+        legacy = d.units["legacy_sync"].logic
+        self.assertEqual([l.kind for l in legacy], ["ff", "pass"])   # always @(posedge clk)
+
+    def test_defines_table(self):
+        rows = dict((r["name"], r) for r in self.d.defines_table())
+        self.assertTrue(rows["SOC_DEFINES_SVH"]["guard"])
+        self.assertEqual(rows["DATA_W"]["value"], "32")
+        self.assertEqual(len(rows["HAS_DEBUG"]["tested"]), 2)
+
+
+class TrickyTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.d = design([TRICKY])
+
+    def test_ports_and_conditions(self):
+        u = self.d.units["tricky_top"]
+        names = [p.name for p in u.ports]
+        self.assertEqual(names, ["clk", "rst", "a", "w_in", "w_out", "neither", "pad", "s"])
+        self.assertEqual(u.port("neither").cond, "!EXTRA_PORTS && !OTHER")
+        self.assertEqual(u.port("a").unpacked, ["[N]"])
+        d2 = design([TRICKY], {"OTHER": ""})
+        self.assertIn("other", [p.name for p in d2.units["tricky_top"].ports])
+
+    def test_generate_and_instances(self):
+        u = self.d.units["tricky_top"]
+        insts = dict((i.name, i) for i in u.instances)
+        self.assertEqual(insts["u_leaf_big"].gen, "g_big")
+        self.assertEqual(insts["u_leaf"].gen, "g_arr")
+        self.assertEqual(insts["u_case_wide"].gen, "g_wide")
+        self.assertIn("u_inst0", insts)              # from a macro with `` pasting
+        self.assertEqual(insts["u_arr"].array, "[3:0]")
+        self.assertEqual(insts["b1"].type_name, "bufif1")
+        self.assertIn(r"\u_reg[0]", insts)
+        self.assertEqual(self.d.warnings, [])
+
+    def test_type_parameter_width(self):
+        d = self.d
+        u = d.units["tricky_top"]
+        big = [i for i in u.instances if i.name == "u_leaf_big"][0]
+        _, _, pins = instance_pins(d, big, d.param_env(u))
+        self.assertEqual([p.width for p in pins], [8, 8])
+
+    def test_package_types(self):
+        d = self.d
+        widths = dict((t.name, d.typedef_width(t)) for t in d.packages["tricky_pkg"].typedefs)
+        self.assertEqual(widths, {"byte_t": 8, "word_t": 16, "word_u": 16})
+
+
+class ExprTests(unittest.TestCase):
+    def test_eval(self):
+        env = {"W": 8, "D": 32}
+        self.assertEqual(evaluate("W*2-1", env), 15)
+        self.assertEqual(evaluate("$clog2(D)", env), 5)
+        self.assertEqual(evaluate("D > 16 ? 4 : 2", env), 4)
+        self.assertEqual(dim_size("[W-1:0]", env), 8)
+        self.assertEqual(dim_size("[0:D-1]", env), 32)
+        self.assertEqual(dim_size("[3]", env), 3)
+        self.assertIsNone(evaluate("X+1", env))
+
+    def test_nets(self):
+        self.assertEqual(nets_of("{a, b[W-1:0], 2'b01}"), frozenset(("a", "b")))
+        self.assertEqual(nets_of("u_bus.master"), frozenset(("u_bus",)))
+
+
+class FilelistTests(unittest.TestCase):
+    def test_filelist_options(self):
+        tmp = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(tmp, "inc"))
+            open(os.path.join(tmp, "a.sv"), "w").close()
+            with open(os.path.join(tmp, "x.f"), "w") as f:
+                f.write("// comment\n+incdir+inc\n+define+FOO=3+BAR\n-y lib +libext+.sv\na.sv\n")
+            src = parse_args(["-f", os.path.join(tmp, "x.f"), "-DBAZ"])
+            self.assertEqual([os.path.basename(p) for p in src.files], ["a.sv"])
+            self.assertEqual(src.defines, {"FOO": "3", "BAR": "", "BAZ": ""})
+            self.assertTrue(src.incdirs[0].endswith("inc"))
+            self.assertEqual(src.libext, [".sv"])
+        finally:
+            shutil.rmtree(tmp)
+
+
+class GeneratorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.d = design(["-f", "files.f"])
+
+    def test_all_generators_run(self):
+        for name in ("sync_fifo", "req_engine", "soc_top", "legacy_sync"):
+            g = Generator(self.d, self.d.units[name])
+            for k, _ in GENERATORS:
+                out = g.generate(k)
+                self.assertTrue(out.strip(), (name, k))
+
+    def test_interface_refused_when_module_has_one(self):
+        g = Generator(self.d, self.d.units["req_engine"])
+        self.assertIn("already has interface ports", g.gen_intf())
+        self.assertIn("bus_pkg::*, req_engine_pkg::*", g.gen_wire2struct())
+
+    def test_struct_content(self):
+        g = Generator(self.d, self.d.units["sync_fifo"])
+        pkg = g.gen_pkg()
+        self.assertIn("typedef struct packed {", pkg)
+        self.assertIn("} sync_fifo_in_t;", pkg)
+        self.assertIn("logic [WIDTH-1:0] rdata;", pkg)
+        self.assertIn("localparam int AW = $clog2(DEPTH);", pkg)
+
+    def test_generated_code_lints_with_verilator(self):
+        exe = shutil.which("verilator_bin") or shutil.which("verilator")
+        if not exe:
+            self.skipTest("verilator not installed")
+        tmp = tempfile.mkdtemp()
+        try:
+            rtl = [os.path.join(EXAMPLES, "rtl", f) for f in (
+                "bus_pkg.sv", "simple_bus_if.sv", "sync_fifo.sv", "req_engine.sv", "mem_slave.sv",
+                "legacy_sync.v", "debug_unit.sv", "soc_top.sv")]
+            gen = []
+            for name in ("sync_fifo", "req_engine"):
+                g = Generator(self.d, self.d.units[name])
+                kinds = ["pkg", "wire2struct", "struct2wire", "struct_wrap"]
+                if not self.d.units[name].has_interface_ports():
+                    kinds += ["intf", "wire2if", "if2wire", "if_wrap"]
+                for k in kinds:
+                    p = os.path.join(tmp, g.filename(k))
+                    with open(p, "w") as f:
+                        f.write(g.generate(k))
+                    gen.append(p)
+            cmd = [exe, "--lint-only", "-Wno-fatal", "-Wno-MULTITOP", "-Wno-DECLFILENAME",
+                   "-I" + os.path.join(EXAMPLES, "rtl", "include")] + rtl + gen
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               universal_newlines=True)
+            errors = [l for l in r.stdout.splitlines() if l.startswith("%Error")]
+            self.assertEqual(errors, [], r.stdout)
+        finally:
+            shutil.rmtree(tmp)
+
+
+if __name__ == "__main__":
+    unittest.main()

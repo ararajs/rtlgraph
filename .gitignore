@@ -1,0 +1,37 @@
+# --- Secrets: never commit these, even by accident ---
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*credentials*.json
+*secret*
+.npmrc
+.netrc
+.claude/settings.local.json
+
+# --- Python build output and caches ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+*.pickle
+
+# --- rtlgraph output (regenerate any time) ---
+rtlgraph_session.json
+gen/
+
+# --- OS and editor clutter ---
+Thumbs.db
+desktop.ini
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
