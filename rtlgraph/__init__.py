@@ -1,6 +1,6 @@
 """rtlgraph: SystemVerilog hierarchy viewer and port-struct/interface generator."""
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 
 class GuiUnavailable(Exception):
