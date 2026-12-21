@@ -13,6 +13,16 @@ SKIP_FILE = ".rtlgraphignore"
 _ENV_RE = re.compile(r"\$\{(\w+)\}|\$\((\w+)\)|\$(\w+)")
 
 
+def canon_path(path):
+    """Absolute path to the file the OS really opens.  '..' after a symlinked folder
+    means the parent of the link's *target*, so on POSIX such paths go through
+    realpath; plain normpath would collapse '..' as text and point elsewhere."""
+    p = os.path.abspath(path)          # (abspath also tidies '..' as text)
+    if os.name != "nt" and ".." in path.replace("\\", "/").split("/"):
+        p = os.path.realpath(os.path.join(os.getcwd(), path))
+    return os.path.normpath(p)
+
+
 def expand_env(s):
     def repl(m):
         name = m.group(1) or m.group(2) or m.group(3)
@@ -122,7 +132,7 @@ class SourceSet(object):
         self.warnings = []
 
     def add_file(self, path):
-        p = os.path.normpath(os.path.abspath(path))
+        p = canon_path(path)
         real = os.path.normcase(os.path.realpath(p))
         seen = self._seen()
         if real not in seen:       # the same file reached through a link counts once
@@ -137,7 +147,7 @@ class SourceSet(object):
         return s
 
     def add_incdir(self, d):
-        d = os.path.normpath(os.path.abspath(d))
+        d = canon_path(d)
         if d not in self.incdirs:
             self.incdirs.append(d)
 
@@ -145,7 +155,7 @@ class SourceSet(object):
         """Scan a directory recursively (no depth limit) for sources.  Symlinked
         folders are followed, each real folder once, so link loops can't hang it.
         Header folders become incdirs; folders that can't be read are reported."""
-        d = os.path.normpath(os.path.abspath(d))
+        d = canon_path(d)
         self.scanned.append(d)
         found = []
         visited = set()
@@ -192,7 +202,7 @@ class SourceSet(object):
 
     def explain(self, path):
         """Plain-language answer to 'was this file read, and if not, why?'"""
-        p = os.path.normpath(os.path.abspath(path))
+        p = canon_path(path)
         real = os.path.normcase(os.path.realpath(p))
         if not os.path.exists(p):
             return "not found: %s" % p
@@ -268,15 +278,58 @@ def _resolve(path, base):
     return cand
 
 
+class _Arg(str):
+    """A filelist token that remembers where it came from (file, line)."""
+    where = None
+
+
 def _tokens_of_filelist(path):
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         text = f.read()
-    text = re.sub(r"/\*[\s\S]*?\*/", " ", text)
+    # /* ... */ comments, but not the '/*' inside a path glob like rtl/*.sv;
+    # newlines are kept so line numbers stay right
+    text = re.sub(r"(^|(?<=\s))/\*[\s\S]*?\*/",
+                  lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
     out = []
-    for line in text.splitlines():
+    for no, line in enumerate(text.splitlines(), 1):
         line = re.sub(r"(^|\s)(//|#).*$", "", line)
-        out.extend(line.split())
+        for t in line.split():
+            if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'":
+                t = t[1:-1]            # "quoted/path.sv"
+            a = _Arg(t)
+            a.where = (os.path.normpath(os.path.abspath(path)), no)
+            out.append(a)
     return out
+
+
+def _not_found(kind, a, base):
+    """'file not found' with the places that were tried and where the path came from."""
+    raw = str(a)
+    path = expand_env(raw)
+    tried = []
+    if os.path.isabs(path):
+        tried.append(path)
+    else:
+        tried.append(os.path.normpath(os.path.join(base, path)))
+        cwd_cand = os.path.normpath(os.path.abspath(path))
+        if cwd_cand not in tried:
+            tried.append(cwd_cand)
+    msg = "%s not found: %s" % (kind, raw)
+    if path != raw:
+        msg += " (= %s)" % path
+    left = re.findall(r"\$\{?(\w+)\}?|\$\((\w+)\)", path)
+    if left:
+        names = sorted(set(x or y for x, y in left))
+        msg += "; environment variable %s not set" % ", ".join("$" + n for n in names)
+    where = getattr(a, "where", None)
+    if where:
+        msg += "; from %s line %d" % (where[0], where[1])
+        msg += "; looked next to the filelist: %s" % tried[0]
+        if len(tried) > 1:
+            msg += ", and from the folder you ran in: %s" % tried[1]
+    else:
+        msg += "; looked for: %s" % " and ".join(tried)
+    return msg
 
 
 def parse_args(args, base=None, src=None, depth=0):
@@ -304,11 +357,12 @@ def parse_args(args, base=None, src=None, depth=0):
             fl = _resolve(nxt, base)
             i += 2
             if depth > 20 or not os.path.isfile(fl):
-                src.warnings.append("filelist not found: %s" % nxt)
+                src.warnings.append(_not_found("filelist", nxt, base))
                 continue
-            src.filelists.append(os.path.abspath(fl))
-            src.skip.load(os.path.join(os.path.dirname(os.path.abspath(fl)), SKIP_FILE))
-            parse_args(_tokens_of_filelist(fl), os.path.dirname(os.path.abspath(fl)), src, depth + 1)
+            fl = canon_path(fl)
+            src.filelists.append(fl)
+            src.skip.load(os.path.join(os.path.dirname(fl), SKIP_FILE))
+            parse_args(_tokens_of_filelist(fl), os.path.dirname(fl), src, depth + 1)
             continue
         if a in ("--skip", "-skip") and nxt:
             sk = _resolve(nxt, base)
@@ -360,11 +414,11 @@ def parse_args(args, base=None, src=None, depth=0):
             i += 1
             continue
         if a == "-y" and nxt:
-            src.libdirs.append(os.path.abspath(_resolve(nxt, base)))
+            src.libdirs.append(canon_path(_resolve(nxt, base)))
             i += 2
             continue
         if a == "-v" and nxt:
-            src.libfiles.append(os.path.abspath(_resolve(nxt, base)))
+            src.libfiles.append(canon_path(_resolve(nxt, base)))
             i += 2
             continue
         if a.startswith("-") or a.startswith("+"):
@@ -387,13 +441,14 @@ def parse_args(args, base=None, src=None, depth=0):
             src.add_dir(p)
         elif os.path.isfile(p):
             if p.lower().endswith(".f"):
-                src.filelists.append(os.path.abspath(p))
-                src.skip.load(os.path.join(os.path.dirname(os.path.abspath(p)), SKIP_FILE))
-                parse_args(_tokens_of_filelist(p), os.path.dirname(os.path.abspath(p)), src, depth + 1)
+                p = canon_path(p)
+                src.filelists.append(p)
+                src.skip.load(os.path.join(os.path.dirname(p), SKIP_FILE))
+                parse_args(_tokens_of_filelist(p), os.path.dirname(p), src, depth + 1)
             else:
                 src.add_file(p)
         else:
-            src.warnings.append("file not found: %s" % a)
+            src.warnings.append(_not_found("file", a, base))
         i += 1
     if depth == 0:
         src.apply_skip()

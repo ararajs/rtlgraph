@@ -233,6 +233,68 @@ class FilelistTests(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class FilelistPathTests(unittest.TestCase):
+    """Relative paths in a .f resolve next to the filelist, wherever you run from."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.old_cwd = os.getcwd()
+        for rel, text in (("proj/rtl/a.sv", "module a; endmodule\n"),
+                          ("proj/rtl/sub/b.sv", "module b; endmodule\n"),
+                          ("proj/rtl/glob/g1.sv", "module g1; endmodule\n"),
+                          ("proj/rtl/glob/g2.sv", "module g2; endmodule\n")):
+            p = os.path.join(self.tmp, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(text)
+        os.makedirs(os.path.join(self.tmp, "run"))
+        self.fl = os.path.join(self.tmp, "proj", "flows", "sim", "rtl.f")
+        os.makedirs(os.path.dirname(self.fl))
+        with open(self.fl, "w") as f:
+            f.write("// rtl list\n../../rtl/a.sv\n\"../../rtl/sub/b.sv\"\n../../rtl/glob/*.sv\n"
+                    "/* a real comment */\n../../rtl/missing.sv\n$RTLGRAPH_NOT_SET/x.sv\n")
+
+    def tearDown(self):
+        os.chdir(self.old_cwd)
+        shutil.rmtree(self.tmp)
+
+    def test_relative_to_filelist_from_another_folder(self):
+        os.chdir(os.path.join(self.tmp, "run"))
+        src = parse_args(["-f", os.path.join("..", "proj", "flows", "sim", "rtl.f")])
+        names = sorted(os.path.basename(f) for f in src.files)
+        self.assertEqual(names, ["a.sv", "b.sv", "g1.sv", "g2.sv"])   # quoted path and glob too
+        msgs = [w for w in src.warnings if "missing.sv" in w]
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("rtl.f line 6", msgs[0])
+        self.assertIn("looked next to the filelist", msgs[0])
+        self.assertTrue(any("$RTLGRAPH_NOT_SET not set" in w for w in src.warnings))
+
+    def test_falls_back_to_run_folder(self):
+        cwd_rel = os.path.join(self.tmp, "cwd_list.f")
+        with open(cwd_rel, "w") as f:
+            f.write("proj/rtl/a.sv\n")        # written relative to where you run, not to the .f
+        os.makedirs(os.path.join(self.tmp, "lists"))
+        moved = os.path.join(self.tmp, "lists", "cwd_list.f")
+        os.replace(cwd_rel, moved)
+        os.chdir(self.tmp)
+        src = parse_args(["-f", moved])
+        self.assertEqual([os.path.basename(f) for f in src.files], ["a.sv"])
+
+    @unittest.skipIf(os.name == "nt", "Windows resolves '..' as text, so this case can't happen there")
+    def test_dotdot_after_symlinked_folder(self):
+        # proj/flows is reached through a link; '../rtl' must be taken from the link's target
+        real = os.path.join(self.tmp, "elsewhere", "flows")
+        os.makedirs(real)
+        os.symlink(os.path.join(self.tmp, "proj", "rtl"), os.path.join(self.tmp, "elsewhere", "rtl"))
+        link = os.path.join(self.tmp, "linkdir")
+        os.symlink(real, link)
+        with open(os.path.join(real, "x.f"), "w") as f:
+            f.write("../rtl/a.sv\n")
+        src = parse_args(["-f", os.path.join(link, "x.f")])
+        self.assertEqual(len(src.files), 1)
+        self.assertTrue(os.path.isfile(src.files[0]), src.files[0])
+
+
 class GeneratorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

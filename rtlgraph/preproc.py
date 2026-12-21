@@ -17,6 +17,7 @@ import os
 import re
 from collections import namedtuple
 
+from .filelist import canon_path
 from .lexer import lex, lex_file
 
 Macro = namedtuple("Macro", "params body file line")
@@ -258,7 +259,7 @@ class Preprocessor(object):
             cands.append(fname)
         for c in cands:
             if os.path.isfile(c):
-                return os.path.normpath(os.path.abspath(c))
+                return canon_path(c)
         self.res.warnings.append((self.cur_file, line, "`include file not found: %s" % fname))
         return None
 
