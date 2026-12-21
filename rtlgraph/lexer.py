@@ -51,6 +51,10 @@ _TOKEN_RE = re.compile(
 # rest of a logical line, honouring backslash-newline continuation
 _REST_OF_LINE = re.compile(r"(?:[^\\\n]|\\\r?\n|\\.)*")
 _PLAIN_REST = re.compile(r"[^\n]*")
+# what `include takes: just the file name ("..." or <...>) or a macro holding it.
+# Everything after it on the line is ordinary code: `include can sit mid-line,
+# e.g.  mod #( `include "params.svh" ) u_mod (...);
+_INCLUDE_ARG = re.compile(r'[ \t]*("(?:\\.|[^"\\\n])*"|<[^>\n]*>|`[A-Za-z_][A-Za-z0-9_$]*(?:\([^)\n]*\))?)')
 
 # directives whose whole line carries nothing structural
 SKIP_LINE_DIRECTIVES = frozenset((
@@ -186,11 +190,13 @@ def lex(text, first_line=1, info=None):
                     append(("define", d, line))
                 continue
             if name == "include":
-                rm = _PLAIN_REST.match(text, pos)
-                rest = rm.group(0)
-                pos = rm.end()
-                rest = _strip_body_comments(rest).strip()
-                append(("include", rest, line))
+                directives = True
+                rm = _INCLUDE_ARG.match(text, pos)
+                if rm is not None:
+                    pos = rm.end()
+                    append(("include", rm.group(1), line))
+                else:
+                    append(("include", "", line))
                 continue
             if name in SKIP_LINE_DIRECTIVES:
                 pos = _PLAIN_REST.match(text, pos).end()

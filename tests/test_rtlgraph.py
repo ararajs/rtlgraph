@@ -535,6 +535,27 @@ module d; endmodule
         self.assertNotIn("a", names)                                 # reached through rec -> b
         self.assertNotIn("x", names)                                 # reached through y
 
+    def test_include_in_the_middle_of_a_line(self):
+        self.write("inc/olympus_inst.sv", ".WIDTH(32),\n.DEPTH(`DEPTH_VAL)\n")
+        top = self.write("top.sv", """`define DEPTH_VAL 16
+module top (input logic clk);
+  olympus_apb_arb #( `include "olympus_inst.sv" ) u_arb  (
+    .clk(clk)
+  );
+  arb2 #(`include "missing.svh") u_two (.clk(clk));
+  leaf u_after (.clk(clk));
+endmodule
+module olympus_apb_arb #(parameter WIDTH = 8, DEPTH = 4) (input logic clk); endmodule
+module arb2 (input logic clk); endmodule
+module leaf (input logic clk); endmodule
+""")
+        d = self.build([top, "+incdir+" + os.path.join(self.tmp, "inc")])
+        insts = dict((i.name, i) for i in d.units["top"].instances)
+        self.assertEqual(sorted(insts), ["u_after", "u_arb", "u_two"])
+        self.assertEqual(insts["u_arb"].params, [("WIDTH", "32"), ("DEPTH", "16")])
+        self.assertEqual(d.check_instances(d.units["top"]), [])
+        self.assertTrue(any("`include file not found: missing.svh" in w[2] for w in d.warnings))
+
     def test_undefined_module_flagged(self):
         top = self.write("top.sv", "module top;\n  ghost u_g ();\nendmodule\n")
         d = self.build([top])
