@@ -556,6 +556,27 @@ module leaf (input logic clk); endmodule
         self.assertEqual(d.check_instances(d.units["top"]), [])
         self.assertTrue(any("`include file not found: missing.svh" in w[2] for w in d.warnings))
 
+    def test_cache_from_another_version_is_not_used(self):
+        import rtlgraph.project as project
+        top = self.write("t.sv", "module t; leaf u (); endmodule\nmodule leaf; endmodule\n")
+        cdir = os.path.join(self.tmp, "cache")
+        d = Design(parse_args([top]), cdir)
+        d.build()
+        again = Design(parse_args([top]), cdir)
+        self.assertEqual(again.build()["reused"], 1)           # same version: cache used
+        saved = project.CACHE_VERSION
+        try:
+            project.CACHE_VERSION = (saved[0], "older")          # pretend an older rtlgraph wrote it
+            d = Design(parse_args([top]), cdir)
+            d.build()
+            project.CACHE_VERSION = saved
+            fresh = Design(parse_args([top]), cdir)
+            self.assertEqual(fresh.build()["reused"], 0)        # other version: parsed again
+        finally:
+            project.CACHE_VERSION = saved
+        self.assertGreaterEqual(project.clear_disk_cache(cdir), 1)
+        self.assertEqual([f for f in os.listdir(cdir) if f.startswith("parse_")], [])
+
     def test_undefined_module_flagged(self):
         top = self.write("top.sv", "module top;\n  ghost u_g ();\nendmodule\n")
         d = self.build([top])

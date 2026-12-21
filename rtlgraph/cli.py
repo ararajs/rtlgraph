@@ -19,7 +19,7 @@ import sys
 from . import GuiUnavailable, __version__
 from .filelist import parse_args
 from .generate import GENERATORS, Generator
-from .project import Design, default_cache_dir
+from .project import Design, clear_disk_cache, default_cache_dir
 from .view import instance_pins, short_path
 
 
@@ -154,7 +154,15 @@ def main(argv=None):
                          "automatically from the current folder and from scanned folders)")
     ap.add_argument("--no-cache", action="store_true",
                     help="do not read/write the parse cache in ~/.cache/rtlgraph")
+    ap.add_argument("--clear-cache", action="store_true",
+                    help="delete the parse cache in ~/.cache/rtlgraph (it is rebuilt on the next run)")
     opts, rest = ap.parse_known_args(argv)
+    if opts.clear_cache:
+        n = clear_disk_cache()
+        sys.stderr.write("rtlgraph: removed %d cached parse file(s) from %s\n" % (n, default_cache_dir()))
+        if not rest and not (opts.tree is not None or opts.ports or opts.defines or opts.gen
+                             or opts.detail or opts.check is not None or opts.why or opts.headless):
+            return 0
     for sk in opts.skip:            # handed on to the source parser
         rest += ["--skip", sk]
 

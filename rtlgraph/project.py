@@ -7,6 +7,7 @@ import re
 import time
 import traceback
 
+from . import __version__
 from .expr import dim_size, evaluate
 from .filelist import SourceSet
 from .lexer import lex, lex_file
@@ -182,7 +183,24 @@ class FileEntry(object):
                  "early", "skipped")
 
 
-CACHE_VERSION = 6
+# A parse cached by one rtlgraph version is never reused by another: any change to
+# the lexer, preprocessor or parser can change what a file parses to.
+CACHE_VERSION = (6, __version__)
+
+
+def clear_disk_cache(cache_dir=None):
+    """Delete rtlgraph's cached parses; returns how many files were removed."""
+    d = cache_dir or default_cache_dir()
+    n = 0
+    if os.path.isdir(d):
+        for f in os.listdir(d):
+            if f.startswith("parse_") and (f.endswith(".pickle") or ".pickle.tmp" in f):
+                try:
+                    os.remove(os.path.join(d, f))
+                    n += 1
+                except OSError:
+                    pass
+    return n
 
 
 def default_cache_dir():
