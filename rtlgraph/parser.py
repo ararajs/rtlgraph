@@ -755,6 +755,9 @@ class Parser(object):
                 i = self.skip_block(i + 1, "class", "endclass")
             elif s == "interface" and self.s(i + 1) == "class":
                 i = self.skip_block(i + 1, "class", "endclass")
+            elif s in ("module", "macromodule", "interface", "program"):
+                # a design unit declared inside this one: read it as a unit of its own
+                i = self.parse_unit(i)
             elif s in BLOCKS:
                 i = self.skip_block(i, s, BLOCKS[s])
             elif s in SKIP_TO_SEMI:

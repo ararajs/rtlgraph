@@ -518,6 +518,42 @@ module cell (input logic [7:0] i); endmodule
     def test_check_explains_switched_off(self):
         miss = self.d.check_instances(self.d.units["top"])
         self.assertEqual([(m[2], m[3]) for m in miss], [("u_extra", "switched off: needs `USE_EXTRA")])
+        self.assertEqual(miss[0][4], "leaf u_extra (.i(a), .o());")   # the source line itself
+
+    def test_check_ignores_non_module_level_code(self):
+        src = """module outer (input logic clk);
+  leaf u_real (.i(clk));
+  bind leaf
+    checker_m u_chk (.*);
+  module inner_m (input logic x);
+    leaf u_in_inner (.i(x));
+  endmodule
+  inner_m u_inner (.x(clk));
+  always_comb begin
+    my_task some_arg (clk);
+  end
+  always @(posedge clk) my_task other_arg (clk);
+  function automatic logic f(input logic a);
+    return a;
+  endfunction
+  covergroup cg @(posedge clk);
+    coverpoint clk;
+  endgroup
+  cg cg_inst = new();
+  leaf u_last (.i(clk));
+endmodule
+module leaf (input logic i); endmodule
+module checker_m (input logic i); endmodule
+"""
+        p = os.path.join(self.tmp, "fa.sv")
+        with open(p, "w") as f:
+            f.write(src)
+        d = Design(parse_args([p]))
+        d.build()
+        self.assertEqual(d.check_instances(d.units["outer"]), [])
+        self.assertIn("inner_m", d.units)                         # nested module is a unit
+        self.assertEqual([i.name for i in d.units["inner_m"].instances], ["u_in_inner"])
+        self.assertEqual(d.inst_kind(d.units["outer"].instances[1]), "module")
 
 
 class HeadlessTests(unittest.TestCase):

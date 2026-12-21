@@ -9,7 +9,7 @@ import traceback
 
 from .expr import dim_size, evaluate
 from .filelist import SourceSet
-from .lexer import lex_file
+from .lexer import lex, lex_file
 from .parser import CONFIG_ONLY, GATES, KEYWORDS, parse_tokens
 from .preproc import Macro, NOT_FORCED, Preprocessor, macro_key
 from .view import short_path
@@ -60,6 +60,96 @@ def _blank_comments(text):
     """Comments, strings and `define bodies -> spaces (newlines kept, so line
     numbers stay)."""
     return _COMMENTS.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
+_PROC = frozenset(("always", "always_ff", "always_comb", "always_latch", "initial", "final"))
+_SPAN_BLOCKS = {"function": "endfunction", "task": "endtask", "class": "endclass",
+                "covergroup": "endgroup", "property": "endproperty", "sequence": "endsequence",
+                "clocking": "endclocking", "checker": "endchecker", "specify": "endspecify",
+                "module": "endmodule", "macromodule": "endmodule", "interface": "endinterface",
+                "program": "endprogram", "config": "endconfig"}
+
+
+_SPAN_HINT = re.compile(r"\b(?:always\w*|initial|final|bind|" + "|".join(
+    k for k in ("function", "task", "class", "covergroup", "property", "sequence", "clocking",
+                "checker", "specify", "module", "macromodule", "interface", "program",
+                "config")) + r")\b")
+
+
+def _not_module_level(text, first_line):
+    """Line numbers inside code where an instance can't be: procedural blocks,
+    functions/tasks/classes/covergroups..., nested design units and bind statements.
+    The unit's own header keyword (the first token) is not counted."""
+    hits = _SPAN_HINT.findall(text)
+    if len(hits) <= 1:            # only the unit's own keyword (netlists): nothing to do
+        return set()
+    toks = lex(text, first_line)
+    n = len(toks)
+    blocked = set()
+
+    def to_semi(k):
+        depth = 0
+        while k < n:
+            s = toks[k][1]
+            if s in ("(", "[", "{", "'{"):
+                depth += 1
+            elif s in (")", "]", "}"):
+                depth -= 1
+            elif s == ";" and depth <= 0:
+                return k
+            k += 1
+        return n - 1
+
+    def to_end(k, kw, endkw):
+        depth = 0
+        while k < n:
+            s = toks[k][1]
+            if toks[k][0] == "id":
+                if s == kw:
+                    depth += 1
+                elif s == endkw:
+                    depth -= 1
+                    if depth == 0:
+                        return k
+            k += 1
+        return n - 1
+
+    k = 1   # token 0 is the unit's own 'module'/'interface' keyword
+    while k < n:
+        kind, s, line = toks[k][0], toks[k][1], toks[k][2]
+        end = None
+        if kind == "id" and s in _PROC:
+            j = k + 1
+            if j < n and toks[j][1] == "@":
+                j += 1
+                if j < n and toks[j][1] == "(":
+                    depth = 0
+                    while j < n:
+                        if toks[j][1] == "(":
+                            depth += 1
+                        elif toks[j][1] == ")":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        j += 1
+                j += 1
+            end = to_end(j, "begin", "end") if j < n and toks[j][1] == "begin" else to_semi(j)
+        elif kind == "id" and s == "bind":
+            end = to_semi(k)
+        elif kind == "id" and s in _SPAN_BLOCKS:
+            prev = toks[k - 1][1] if k else ""
+            if prev in ("extern", "pure", "virtual", "import", "export", "typedef", "default",
+                        "global", "assert", "assume", "cover", "restrict", "expect") \
+                    or (s == "interface" and k + 1 < n and toks[k + 1][1] == "class"):
+                end = to_semi(k)        # a prototype / declaration, no body
+            else:
+                end = to_end(k, s, _SPAN_BLOCKS[s])
+        if end is not None:
+            blocked.update(range(line, toks[end][2] + 1))
+            k = end + 1
+            continue
+        k += 1
+    return blocked
 
 
 def _late_key(late):
@@ -479,18 +569,21 @@ class Design(object):
         if u.kind not in ("module", "program", "interface") or not u.file:
             return []
         cache = self.__dict__.setdefault("_src_cache", {})
-        lines = cache.get(u.file)
-        if lines is None:
+        ent = cache.get(u.file)
+        if ent is None:
             try:
                 with open(u.file, "r", encoding="utf-8", errors="replace") as f:
-                    lines = _blank_comments(f.read()).split("\n")
+                    raw = f.read()
+                ent = (_blank_comments(raw).split("\n"), raw.split("\n"))
             except OSError:
-                lines = []
-            cache[u.file] = lines
+                ent = ([], [])
+            cache[u.file] = ent
+        lines, raw_lines = ent
         if not lines or u.end_line < u.line:
             return []
         first = u.line
         body = "\n".join(lines[first - 1:u.end_line])
+        blocked = _not_module_level(body, first)
         have = set(i.name for i in u.instances)
         skipped = [(a, b, c) for e in self.entries for (f, a, b, c) in e.skipped if f == u.file]
         found = []
@@ -501,8 +594,8 @@ class Design(object):
                                                              "program", "bind"):
                 continue
             line = first + body.count("\n", 0, m.start("name"))
-            if line == u.line:
-                continue                      # the module header itself
+            if line == u.line or line in blocked:
+                continue                      # the header, or code where instances can't be
             reason = ""
             for (a, b, c) in skipped:
                 if a <= line <= b:
@@ -510,7 +603,11 @@ class Design(object):
                     break
             if not reason and typ.startswith("`"):
                 reason = "the type comes from macro %s" % typ
-            found.append((line, typ, name, reason or "not read by the parser"))
+            text = raw_lines[line - 1].strip() if line - 1 < len(raw_lines) else ""
+            if len(text) > 90:
+                text = text[:87] + "..."
+            found.append((line, typ, name, reason or "not read by the parser (please report this "
+                                                     "line: it may be a parser gap)", text))
         return found
 
     def notes_for(self, u):
@@ -528,9 +625,9 @@ class Design(object):
         for (f, line, msg) in self.warnings:
             if f == u.file and u.line <= line <= u.end_line and " is defined " not in msg:
                 notes.append("line %d: %s" % (line, msg))
-        for (line, typ, name, reason) in self.check_instances(u):
-            notes.append("line %d: %s %s looks like an instance but isn't shown (%s)" % (
-                line, typ, name, reason))
+        for (line, typ, name, reason, text) in self.check_instances(u):
+            notes.append("line %d: %s %s looks like an instance but isn't shown (%s)  |  %s" % (
+                line, typ, name, reason, text))
         return notes
 
     # -- queries ---------------------------------------------------------------

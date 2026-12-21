@@ -234,9 +234,9 @@ def main(argv=None):
                 continue
             miss = d.check_instances(u)
             total += len(miss)
-            for (line, typ, inst, reason) in miss:
-                print("%s:%d: %s %s (in %s) looks like an instance but isn't shown: %s" % (
-                    short_path(u.file), line, typ, inst, name, reason))
+            for (line, typ, inst, reason, text) in miss:
+                print("%s:%d: %s %s (in %s) looks like an instance but isn't shown: %s\n    %s" % (
+                    short_path(u.file), line, typ, inst, name, reason, text))
         print("%d possible missed instance(s) in %d module(s) checked" % (total, len(names)))
     if opts.defines:
         for r in d.defines_table():
