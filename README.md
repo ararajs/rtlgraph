@@ -55,7 +55,12 @@ Select a module and open the Generate tab. It writes:
 
 - `M_pkg` with `M_in_t` (all inputs) and `M_out_t` (all outputs)
 - `M_if`, an interface with every port signal and `dut`, `tb`, `mon` and `drv` modports
-- `M_wire2struct` and `M_struct2wire`
+- `M_wire2struct` and `M_struct2wire`, which convert both structs at once
+- one converter per struct and direction:
+  - `M_in_struct2wires`: `M_in_t` as an input, its wires as outputs
+  - `M_in_wires2struct`: the wires as inputs, `M_in_t` as an output
+  - `M_out_struct2wires`: `M_out_t` as an input, its wires as outputs
+  - `M_out_wires2struct`: the wires as inputs, `M_out_t` as an output
 - `M_wire2if` and `M_if2wire`
 - `M_struct_wrap` and `M_if_wrap`, copies of M with struct or interface ports that instantiate the original
 - a TikZ block symbol of the module, for LaTeX documents

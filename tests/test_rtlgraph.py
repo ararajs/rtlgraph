@@ -320,6 +320,20 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn("logic [WIDTH-1:0] rdata;", pkg)
         self.assertIn("localparam int AW = $clog2(DEPTH);", pkg)
 
+    def test_single_struct_converters(self):
+        g = Generator(self.d, self.d.units["sync_fifo"])
+        t = g.generate("in_struct2wires")
+        self.assertIn("module sync_fifo_in_struct2wires", t)
+        self.assertIn("input  sync_fifo_in_t", t)
+        self.assertIn("assign wdata = in_s.wdata;", t)
+        self.assertNotIn("rdata", t)
+        t = g.generate("out_wires2struct")
+        self.assertIn("output sync_fifo_out_t", t)
+        self.assertIn("assign out_s.rdata = rdata;", t)
+        self.assertNotIn("wdata", t)
+        self.assertEqual(g.filename("in_wires2struct"), "sync_fifo_in_wires2struct.sv")
+        self.assertEqual(g.filename("out_struct2wires"), "sync_fifo_out_struct2wires.sv")
+
     def test_generated_code_lints_with_verilator(self):
         exe = shutil.which("verilator_bin") or shutil.which("verilator")
         if not exe:
@@ -332,7 +346,8 @@ class GeneratorTests(unittest.TestCase):
             gen = []
             for name in ("sync_fifo", "req_engine"):
                 g = Generator(self.d, self.d.units[name])
-                kinds = ["pkg", "wire2struct", "struct2wire", "struct_wrap"]
+                kinds = ["pkg", "wire2struct", "struct2wire", "struct_wrap", "in_struct2wires",
+                         "in_wires2struct", "out_struct2wires", "out_wires2struct"]
                 if not self.d.units[name].has_interface_ports():
                     kinds += ["intf", "wire2if", "if2wire", "if_wrap"]
                 for k in kinds:

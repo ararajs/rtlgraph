@@ -6,6 +6,10 @@ For a module ``M`` it can produce:
   M_if            interface with all port signals and dut / tb / mon / drv modports
   M_wire2struct   packs individual wires into M_in_t / M_out_t
   M_struct2wire   unpacks M_in_t / M_out_t into individual wires
+  M_in_struct2wires   unpacks M_in_t into its wires
+  M_in_wires2struct   packs the input wires into M_in_t
+  M_out_struct2wires  unpacks M_out_t into its wires
+  M_out_wires2struct  packs the output wires into M_out_t
   M_wire2if       drives an M_if from individual wires
   M_if2wire       reads an M_if out to individual wires
   M_struct_wrap   M with struct ports (instantiates M)
@@ -26,6 +30,10 @@ GENERATORS = [
     ("intf", "Interface"),
     ("wire2struct", "Wire -> struct helper"),
     ("struct2wire", "Struct -> wire helper"),
+    ("in_struct2wires", "In struct (input) -> wires"),
+    ("in_wires2struct", "Wires -> in struct (output)"),
+    ("out_struct2wires", "Out struct (input) -> wires"),
+    ("out_wires2struct", "Wires -> out struct (output)"),
     ("wire2if", "Wire -> interface helper"),
     ("if2wire", "Interface -> wire helper"),
     ("struct_wrap", "Struct wrapper of the module"),
@@ -277,6 +285,49 @@ class Generator(object):
         out.append("endmodule : %s_struct2wire\n" % self.prefix)
         return "".join(out)
 
+    def _struct_conv(self, which, struct_dir):
+        """One struct <-> its own wires.
+
+        which: "in" (M_in_t, the module's inputs) or "out" (M_out_t, its outputs).
+        struct_dir: "in" means the struct is an input and the wires are outputs;
+        "out" means the wires are inputs and the struct is an output.
+        """
+        name = "%s_%s_%s" % (self.prefix, which, "struct2wires" if struct_dir == "in" else "wires2struct")
+        tname, ports = (self.in_t, self.ins) if which == "in" else (self.out_t, self.outs)
+        sname = which + "_s"
+        if struct_dir == "in":
+            what = "%s struct (input) to wires (output)" % which
+        else:
+            what = "wires (input) to %s struct (output)" % which
+        out = [self.header(what.capitalize()), self.notes()]
+        out.append("module %s\n%s(\n" % (name, self.imports_line(self.pkg)))
+        if struct_dir == "in":
+            rows = [("  input ", tname, sname)] + self._wire_ports(ports, "output")
+        else:
+            rows = self._wire_ports(ports, "input ") + [("  output", tname, sname)]
+        out.append(self._port_block(rows) + "\n);\n")
+        for p in ports:
+            if struct_dir == "in":
+                out.append("  assign %s = %s.%s;\n" % (p.name, sname, p.name))
+            else:
+                out.append("  assign %s.%s = %s;\n" % (sname, p.name, p.name))
+        if not ports and struct_dir == "out":
+            out.append("  assign %s._unused = 1'b0;\n" % sname)
+        out.append("endmodule : %s\n" % name)
+        return "".join(out)
+
+    def gen_in_struct2wires(self):
+        return self._struct_conv("in", "in")
+
+    def gen_in_wires2struct(self):
+        return self._struct_conv("in", "out")
+
+    def gen_out_struct2wires(self):
+        return self._struct_conv("out", "in")
+
+    def gen_out_wires2struct(self):
+        return self._struct_conv("out", "out")
+
     def _if_helper(self, name, modport, wire_dir, to_if):
         if self.ifports:
             return self.gen_intf()
@@ -408,6 +459,10 @@ class Generator(object):
             "pkg": self.pkg + ".sv", "intf": self.intf + ".sv",
             "wire2struct": self.prefix + "_wire2struct.sv",
             "struct2wire": self.prefix + "_struct2wire.sv",
+            "in_struct2wires": self.prefix + "_in_struct2wires.sv",
+            "in_wires2struct": self.prefix + "_in_wires2struct.sv",
+            "out_struct2wires": self.prefix + "_out_struct2wires.sv",
+            "out_wires2struct": self.prefix + "_out_wires2struct.sv",
             "wire2if": self.prefix + "_wire2if.sv", "if2wire": self.prefix + "_if2wire.sv",
             "struct_wrap": self.prefix + "_struct_wrap.sv", "if_wrap": self.prefix + "_if_wrap.sv",
             "tikz": self.prefix + "_symbol.tex",
