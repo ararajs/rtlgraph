@@ -2168,7 +2168,11 @@ def run(args=None, top=None, session=None, use_cache=True, force=(), undef=()):
         forced[k] = v
     for u in undef or ():
         forced[u] = None
-    root = tk.Tk()
+    try:
+        root = tk.Tk()
+    except tk.TclError as ex:  # e.g. no $DISPLAY over ssh
+        from . import GuiUnavailable
+        raise GuiUnavailable(str(ex))
     app = App(root, args, top, use_cache, forced)
     if session:
         root.after(60, lambda: app.load_session(session))

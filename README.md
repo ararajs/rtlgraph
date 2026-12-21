@@ -4,7 +4,7 @@
 
 A small SystemVerilog hierarchy viewer. Point it at your sources or filelist and it shows each module as a box with its ports, the instances inside it as smaller boxes, and lets you click down through the hierarchy. For any module it can also write out input/output structs, an interface, and the helper modules that convert between wires, structs and interfaces.
 
-It is plain Python 3 (3.7 or newer) with Tkinter for the window. There are no other packages to install, so it runs the same on a Linux server as on Windows.
+It is plain Python 3 (3.7 or newer) with Tkinter for the window. There are no other packages to install, so it runs the same on a Linux server as on Windows. If a machine's Python has no Tkinter, everything except the window still works from the command line (see below).
 
 ![Main view](docs/main.png)
 
@@ -64,12 +64,30 @@ If the module already has an interface port, no interface is generated and the s
 
 ## Command line without the window
 
+Add `--headless` to any command, or set `RTLGRAPH_HEADLESS=1` once in your shell, and rtlgraph never loads Tkinter. With no other option it prints the instance tree. You don't strictly need the flag: if Tkinter is missing, or there is no display (an ssh session without X, say), rtlgraph says so and prints the tree instead of failing.
+
 ```
-python -m rtlgraph -f files.f --tree                 # instance tree of every top
+python -m rtlgraph -f files.f --headless             # instance tree of every top
+python -m rtlgraph -f files.f --tree                 # same, explicitly
 python -m rtlgraph -f files.f --ports sync_fifo      # parameters and ports
+python -m rtlgraph -f files.f --detail soc_top       # every instance's pin connections + internal logic
 python -m rtlgraph -f files.f --defines              # macros and their state
 python -m rtlgraph -f files.f --gen sync_fifo --out gen/ --what pkg,intf,if2wire
 python -m rtlgraph -f files.f --undef HAS_DEBUG --tree
+```
+
+`--detail` is the text version of the schematic. It lists each instance with its parameter overrides, every pin with its direction, width and what it connects to, and then the internal logic as `kind name  reads -> writes` lines, with the clocks for flops.
+
+```
+module soc_top  (rtl/soc_top.sv:2)
+  u_fifo : sync_fifo #(WIDTH=32, DEPTH=32)
+      input     clk          <- clk
+      input     wdata [32]   <- din
+      output    full         -> full
+      ...
+  internal logic:
+    assign               full, empty -> busy   (line 57)
+    ff      p_din_q      clk, rst_n, busy, din -> din_q   clock: clk, rst_n   (line 58)
 ```
 
 ## How it works and its limits

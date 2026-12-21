@@ -286,5 +286,58 @@ class GeneratorTests(unittest.TestCase):
             shutil.rmtree(tmp)
 
 
+class HeadlessTests(unittest.TestCase):
+    """Servers often have a Python without Tkinter, or no display."""
+
+    def run_cli(self, args, block_tk=True, env_extra=None, fake_no_display=False):
+        code = (
+            "import sys\n"
+            + ("sys.modules['tkinter'] = None\nsys.modules['_tkinter'] = None\n" if block_tk else "")
+            + "sys.path.insert(0, %r)\n" % ROOT
+            + ("import tkinter\n"
+               "def _no(*a, **k): raise tkinter.TclError('no display name and no $DISPLAY')\n"
+               "tkinter.Tk = _no\n" if fake_no_display else "")
+            + "from rtlgraph.cli import main\n"
+            "rc = main(%r)\n"
+            "print('TK_LOADED=%%s' %% bool(sys.modules.get('tkinter')))\n"
+            "sys.exit(rc)\n" % args)
+        env = dict(os.environ)
+        env.update(env_extra or {})
+        r = subprocess.run([sys.executable, "-c", code], cwd=EXAMPLES, env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+        return r.returncode, r.stdout
+
+    def test_falls_back_without_tkinter(self):
+        rc, out = self.run_cli(["-f", "files.f", "--no-cache"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Tkinter is not available", out)
+        self.assertIn("|-- u_fifo : sync_fifo", out)
+
+    def test_headless_never_imports_tkinter(self):
+        rc, out = self.run_cli(["-f", "files.f", "--no-cache", "--headless"], block_tk=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("TK_LOADED=False", out)
+        rc, out = self.run_cli(["-f", "files.f", "--no-cache"], block_tk=False,
+                               env_extra={"RTLGRAPH_HEADLESS": "1"})
+        self.assertIn("TK_LOADED=False", out)
+
+    def test_no_display_falls_back(self):
+        try:
+            import tkinter  # noqa: F401
+        except ImportError:
+            self.skipTest("no tkinter here to fake a missing display with")
+        rc, out = self.run_cli(["-f", "files.f", "--no-cache"], block_tk=False, fake_no_display=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("the window can't open", out)
+        self.assertIn("soc_top", out)
+
+    def test_detail(self):
+        rc, out = self.run_cli(["-f", "files.f", "--no-cache", "--detail", "soc_top"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("u_fifo : sync_fifo #(WIDTH=32, DEPTH=32)", out)
+        self.assertRegex(out, r"input\s+wdata\s+\[32\]\s+<- din")
+        self.assertRegex(out, r"ff\s+p_din_q\s+clk, rst_n, busy, din -> din_q")
+
+
 if __name__ == "__main__":
     unittest.main()

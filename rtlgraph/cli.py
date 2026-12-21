@@ -5,17 +5,22 @@
 Source options are the usual simulator ones and can be mixed freely:
     file.sv dir/ -f files.f +incdir+dir -I dir +define+A=1 -D A=1 -y libdir -v lib.v +libext+.v
 
-Without --tree/--ports/--gen/--defines the GUI opens.
+Without --tree/--ports/--detail/--gen/--defines the GUI opens.  With --headless (or the
+environment variable RTLGRAPH_HEADLESS=1) Tkinter is never imported, and with no other
+action the instance tree is printed.  If the window can't open (no Tkinter, no display)
+the same happens automatically.
 """
 
 import argparse
+import json
 import os
 import sys
 
-from . import __version__
+from . import GuiUnavailable, __version__
 from .filelist import parse_args
 from .generate import GENERATORS, Generator
 from .project import Design, default_cache_dir
+from .view import instance_pins, short_path
 
 
 def _print_tree(d, name, prefix="", depth=0, max_depth=50, seen=None, out=sys.stdout):
@@ -59,6 +64,52 @@ def _print_ports(d, name, out=sys.stdout):
     return 0
 
 
+def _print_detail(d, name, out=sys.stdout):
+    """Text version of the schematic: instances with every pin's connection, then
+    the internal logic (assigns / always blocks)."""
+    u = d.units.get(name)
+    if u is None:
+        out.write("no such module: %s\n" % name)
+        return 1
+    env = d.param_env(u)
+    out.write("%s %s  (%s:%d)\n" % (u.kind, u.name, short_path(u.file), u.line))
+    if not u.instances:
+        out.write("  no instances\n")
+    for inst in u.instances:
+        kind = d.inst_kind(inst)
+        head = "  %s%s : %s" % (inst.name, inst.array, inst.type_name)
+        if inst.params:
+            head += " #(%s)" % ", ".join(("%s=%s" % (n, v)) if n else v for n, v in inst.params)
+        if kind != "module":
+            head += "  [%s]" % kind
+        if inst.gen:
+            head += "  gen:" + inst.gen
+        if inst.cond:
+            head += "  `" + inst.cond
+        out.write(head + "\n")
+        _child, _kind, pins = instance_pins(d, inst, env)
+        if not pins:
+            continue
+        wn = max(len(p.name) for p in pins)
+        for p in pins:
+            w = p.width_label()
+            arrow = {"input": "<-", "output": "->", "inout": "<>"}.get(p.direction, "--")
+            out.write("      %-9s %-*s %-6s %s %s\n" % (
+                p.direction, wn, p.name, ("[%s]" % w) if w else "", arrow,
+                "(open)" if not p.expr else p.expr))
+    if u.logic:
+        skip = set(env)
+        out.write("  internal logic:\n")
+        for lg in u.logic:
+            reads = [x for x in lg.reads if x not in skip]
+            writes = [x for x in lg.writes if x not in skip]
+            name = lg.label if lg.label not in ("assign",) else ""
+            out.write("    %-7s %-12s %s -> %s%s   (line %d)\n" % (
+                lg.kind, name, ", ".join(reads) or "-", ", ".join(writes) or "-",
+                ("   clock: " + ", ".join(lg.clocks)) if lg.clocks else "", lg.line))
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(
@@ -67,6 +118,9 @@ def main(argv=None):
                     "as a source file, folder or simulator-style option (-f, +incdir+, +define+, "
                     "-I, -D, -y, -v, +libext+).")
     ap.add_argument("--version", action="version", version="rtlgraph " + __version__)
+    ap.add_argument("--headless", "--no-gui", action="store_true",
+                    help="never open the window (Tkinter is not imported); with no other "
+                         "action, print the instance tree. Same as RTLGRAPH_HEADLESS=1")
     ap.add_argument("--top", help="module to show first")
     ap.add_argument("--session", help="open a saved session (.json)")
     ap.add_argument("--force", action="append", default=[], metavar="NAME[=VALUE]",
@@ -76,6 +130,8 @@ def main(argv=None):
     ap.add_argument("--tree", nargs="?", const="", metavar="TOP",
                     help="print the instance tree (of TOP or of every top module) and exit")
     ap.add_argument("--ports", metavar="MODULE", help="print parameters and ports and exit")
+    ap.add_argument("--detail", metavar="MODULE",
+                    help="print instances with each pin's connection, and the internal logic")
     ap.add_argument("--defines", action="store_true", help="list macros used by the design and exit")
     ap.add_argument("--gen", metavar="MODULE", help="generate structs/interface/helpers and exit")
     ap.add_argument("--what", default="all",
@@ -87,11 +143,33 @@ def main(argv=None):
                     help="do not read/write the parse cache in ~/.cache/rtlgraph")
     opts, rest = ap.parse_known_args(argv)
 
-    batch = opts.tree is not None or opts.ports or opts.defines or opts.gen
+    headless = opts.headless or os.environ.get("RTLGRAPH_HEADLESS", "") not in ("", "0")
+    batch = opts.tree is not None or opts.ports or opts.defines or opts.gen or opts.detail
+    if not batch and not headless:
+        try:
+            from .gui import run
+            run(rest, opts.top, opts.session, not opts.no_cache, opts.force, opts.undef)
+            return 0
+        except ImportError as ex:
+            why = "Tkinter is not available (%s)" % ex
+        except GuiUnavailable as ex:
+            why = "the window can't open (%s)" % ex
+        sys.stderr.write("rtlgraph: %s; running headless. Use --tree/--ports/--detail/"
+                         "--defines/--gen, or --headless to skip this check.\n" % why)
     if not batch:
-        from .gui import run
-        run(rest, opts.top, opts.session, not opts.no_cache, opts.force, opts.undef)
-        return 0
+        opts.tree = opts.top or ""
+
+    if opts.session:
+        with open(opts.session, "r", encoding="utf-8") as f:
+            sess = json.load(f)
+        if sess.get("cwd") and os.path.isdir(sess["cwd"]):
+            os.chdir(sess["cwd"])
+        rest = list(sess.get("args", [])) + rest
+        for k, v in sess.get("forced", {}).items():
+            if v is None:
+                opts.undef.append(k)
+            else:
+                opts.force.append("%s=%s" % (k, v))
 
     src = parse_args(rest)
     d = Design(src, None if opts.no_cache else default_cache_dir())
@@ -118,6 +196,8 @@ def main(argv=None):
             _print_tree(d, t)
     if opts.ports:
         rc |= _print_ports(d, opts.ports)
+    if opts.detail:
+        rc |= _print_detail(d, opts.detail)
     if opts.defines:
         for r in d.defines_table():
             print("%-28s %-10s %-6s tested:%-3d %s" % (
