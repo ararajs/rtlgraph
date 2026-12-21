@@ -78,7 +78,7 @@ def substitute_body(body, params, args):
 
 class PreprocResult(object):
     __slots__ = ("tokens", "ctxs", "deps", "effects", "includes", "tested",
-                 "defined", "guards", "warnings")
+                 "defined", "guards", "warnings", "early", "skipped")
 
     def __init__(self):
         self.tokens = []
@@ -90,6 +90,9 @@ class PreprocResult(object):
         self.defined = {}
         self.guards = set()
         self.warnings = []
+        self.early = []     # (name, 'use'/'test', file, line, def file, def line): a macro
+                            # used before its `define (taken from a later file)
+        self.skipped = []   # (file, first line, last line, condition): code switched off
 
 
 class Preprocessor(object):
@@ -99,8 +102,14 @@ class Preprocessor(object):
 
     MAX_DEPTH = 64
 
-    def __init__(self, macros, forced, incdirs, include_cache):
+    def __init__(self, macros, forced, incdirs, include_cache, late=None):
         self.macros = macros
+        # Definitions found anywhere in the design (any file, any order).  Used when a
+        # macro is used or tested before its `define has been read, so the result does
+        # not depend on file order.  A file never borrows a macro it defines itself
+        # (include guards, local defaults).
+        self.late = late or {}
+        self.own = {}
         self.forced = forced  # name -> body string (forced define) or None (forced undef)
         self.incdirs = incdirs
         self.include_cache = include_cache  # path -> (mtime, size, tokens)
@@ -111,6 +120,34 @@ class Preprocessor(object):
         if record and name not in self.modified and name not in r.deps:
             r.deps[name] = macro_key(self.macros.get(name))
         return self.macros.get(name)
+
+    def _lookup_late(self, name, record, line, how):
+        m = self._lookup(name, record)
+        if m is not None or not record:
+            return m
+        self._forced_dep(name)
+        if name in self.forced:
+            return None
+        own = self.own.get(self.cur_file)
+        if own is not None and name in own:
+            return None
+        key = "~" + name
+        lm = self.late.get(name)
+        if key not in self.res.deps:
+            self.res.deps[key] = macro_key(lm)
+        if lm is None or lm.file == self.cur_file:
+            return None
+        self.res.early.append((name, how, self.cur_file, line, lm.file, lm.line))
+        return lm
+
+    def _close_skip(self, fr, line):
+        if fr[5] is not None:
+            self.res.skipped.append((self.cur_file, fr[5], line, fr[3]))
+            fr[5] = None
+
+    def _open_skip(self, fr, line):
+        if fr[0] and not fr[1]:
+            fr[5] = line
 
     def _forced_dep(self, name):
         key = "!" + name
@@ -177,7 +214,8 @@ class Preprocessor(object):
                 labels.append(s)
                 if k == "id":
                     self._note_tested(s, line)
-                    parts.append("True" if self._lookup(s, record) is not None else "False")
+                    parts.append("True" if self._lookup_late(s, record, line, "test") is not None
+                                 else "False")
                 elif s == "&&":
                     parts.append(" and ")
                 elif s == "||":
@@ -197,7 +235,7 @@ class Preprocessor(object):
             return val, "(" + " ".join(labels) + ")"
         name = t[1]
         self._note_tested(name, line)
-        return self._lookup(name, record) is not None, name
+        return self._lookup_late(name, record, line, "test") is not None, name
 
     def _resolve_include(self, raw, line):
         raw = raw.strip()
@@ -235,6 +273,7 @@ class Preprocessor(object):
         else:
             toks = lex_file(path)
             self.include_cache[path] = (st.st_mtime, st.st_size, toks)
+        self.own[path] = set(t[1][0] for t in toks if t[0] == "define")
         self.res.includes[path] = (st.st_mtime, st.st_size)
         self._detect_guard(toks)
         return toks
@@ -289,6 +328,7 @@ class Preprocessor(object):
         self.cur_ctx = self._ctx()
         if tokens is None:
             tokens = lex_file(path)
+        self.own[path] = set(t[1][0] for t in tokens if t[0] == "define")
         self._detect_guard(tokens)
         # frame: [tokens, index, file, line_override, is_file_frame, depth]
         self.stack = [[tokens, 0, path, None, True, 0]]
@@ -312,7 +352,9 @@ class Preprocessor(object):
                         val = not val
                         label = "!" + label
                     act = parent and val
-                    self.conds.append([parent, act, val, label, [label]])
+                    fr = [parent, act, val, label, [label], None]
+                    self.conds.append(fr)
+                    self._open_skip(fr, line)
                     self._refresh_cond()
                     continue
                 if name == "elsif":
@@ -320,6 +362,7 @@ class Preprocessor(object):
                         res.warnings.append((self.cur_file, line, "`elsif without `ifdef"))
                         continue
                     fr = self.conds[-1]
+                    self._close_skip(fr, line)
                     val, label = self._read_condition(line, fr[0] and not fr[2])
                     neg = " && ".join("!" + p if not p.startswith("!") else p[1:] for p in fr[4])
                     act = fr[0] and (not fr[2]) and val
@@ -327,6 +370,7 @@ class Preprocessor(object):
                     fr[2] = fr[2] or val
                     fr[3] = (neg + " && " + label) if neg else label
                     fr[4].append(label)
+                    self._open_skip(fr, line)
                     self._refresh_cond()
                     continue
                 if name == "else":
@@ -334,13 +378,16 @@ class Preprocessor(object):
                         res.warnings.append((self.cur_file, line, "`else without `ifdef"))
                         continue
                     fr = self.conds[-1]
+                    self._close_skip(fr, line)
                     fr[1] = fr[0] and not fr[2]
                     fr[2] = True
                     fr[3] = " && ".join("!" + p if not p.startswith("!") else p[1:] for p in fr[4])
+                    self._open_skip(fr, line)
                     self._refresh_cond()
                     continue
                 if name == "endif":
                     if self.conds:
+                        self._close_skip(self.conds[-1], line)
                         self.conds.pop()
                         self._refresh_cond()
                     else:
@@ -371,7 +418,7 @@ class Preprocessor(object):
                     append(("num", str(line), line, self.cur_ctx))
                     continue
                 # macro usage
-                mac = self._lookup(name)
+                mac = self._lookup_late(name, True, line, "use")
                 if mac is None:
                     res.warnings.append((self.cur_file, line, "undefined macro `%s" % name))
                     append(("id", "`" + name, line, self.cur_ctx))

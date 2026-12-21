@@ -26,6 +26,7 @@ class SourceSet(object):
         self.libfiles = []
         self.libext = [".sv", ".v"]
         self.filelists = []
+        self.headers = []      # headers found by folder scans (macro sources)
         self.warnings = []
 
     def add_file(self, path):
@@ -57,6 +58,9 @@ class SourceSet(object):
                     found.append(os.path.join(root, f))
                 elif low.endswith(HEADER_EXT):
                     has_hdr = True
+                    hp = os.path.normpath(os.path.abspath(os.path.join(root, f)))
+                    if hp not in self.headers:
+                        self.headers.append(hp)
             if has_hdr:
                 self.add_incdir(root)
         self.add_incdir(d)

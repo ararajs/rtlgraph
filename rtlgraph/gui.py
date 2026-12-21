@@ -596,8 +596,11 @@ class App(object):
     def _built(self, stats):
         d = self.design
         self.set_status("%d files (%d reused from cache), %d modules/interfaces, %d packages, "
-                        "%d warnings in %.2fs" % (stats["files"], stats["reused"], stats["units"],
-                                                  stats["packages"], len(d.warnings), stats["seconds"]))
+                        "%d warnings%s in %.2fs" % (
+                            stats["files"], stats["reused"], stats["units"], stats["packages"],
+                            len(d.warnings),
+                            (", %d undefined modules" % stats["undefined"]) if stats.get("undefined") else "",
+                            stats["seconds"]))
         self.fill_hierarchy()
         self.fill_modules()
         self.fill_defines()
@@ -1765,6 +1768,11 @@ class App(object):
                                                          os.path.basename(u.file), u.line)
             if users:
                 head += "\nused in: " + ", ".join(users[:8]) + (" ..." if len(users) > 8 else "")
+            notes = d.notes_for(u) if u.kind != "package" else []
+            if notes:
+                head += "\n" + "\n".join("\u26a0 " + n for n in notes[:5])
+                if len(notes) > 5:
+                    head += "\n\u26a0 ... %d more (Files tab)" % (len(notes) - 5)
             if u.kind == "package":
                 head += "\n%d typedefs, %d parameters" % (len(u.typedefs), len(u.params))
             self.port_info.config(text=head)

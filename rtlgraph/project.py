@@ -11,6 +11,7 @@ from .filelist import SourceSet
 from .lexer import lex_file
 from .parser import GATES, parse_tokens
 from .preproc import Macro, NOT_FORCED, Preprocessor, macro_key
+from .view import short_path
 
 BUILTIN_WIDTH = {
     "logic": 1, "reg": 1, "bit": 1, "wire": 1, "tri": 1, "wand": 1, "wor": 1, "uwire": 1,
@@ -44,12 +45,28 @@ def split_type_dims(text):
     return "".join(core).strip(), dims
 
 
+def _late_key(late):
+    return dict((k, (m.params, m.body, m.file)) for k, m in late.items())
+
+
+def _content(u):
+    return len(u.instances) + len(getattr(u, "logic", ())) + len(u.typedefs)
+
+
+def _describe(u):
+    n = len(u.instances)
+    if _content(u) == 0:
+        return "empty"
+    return "%d instance%s" % (n, "" if n == 1 else "s")
+
+
 class FileEntry(object):
     __slots__ = ("path", "mtime", "size", "deps", "effects", "includes", "units",
-                 "unit_typedefs", "warnings", "tested", "defined", "guards", "seconds")
+                 "unit_typedefs", "warnings", "tested", "defined", "guards", "seconds",
+                 "early", "skipped")
 
 
-CACHE_VERSION = 5
+CACHE_VERSION = 6
 
 
 def default_cache_dir():
@@ -72,6 +89,8 @@ class Design(object):
         self.warnings = []
         self.parents = {}         # unit name -> set of parent unit names
         self.duplicates = {}
+        self.undefined = {}       # module name -> [(parent, instance)] with no definition
+        self.late = {}            # macro name -> Macro defined somewhere in the design
         self.stats = {}
 
     # -- disk cache ---------------------------------------------------------------
@@ -139,6 +158,9 @@ class Design(object):
             if name.startswith("!"):
                 if forced.get(name[1:], NOT_FORCED) != val:
                     return False
+            elif name.startswith("~"):
+                if macro_key(self.late.get(name[1:])) != val:
+                    return False
             elif macro_key(macros.get(name)) != val:
                 return False
         return True
@@ -147,7 +169,7 @@ class Design(object):
         try:
             st = os.stat(path)
         except OSError:
-            self.warnings.append((path, 0, "cannot open file"))
+            self._open_errors.append((path, 0, "cannot open file"))
             return None, False
         e = self.cache.get(path)
         if e is not None and self._entry_valid(e, st, macros):
@@ -162,7 +184,7 @@ class Design(object):
         e.path = path
         e.mtime = st.st_mtime
         e.size = st.st_size
-        pp = Preprocessor(macros, self.forced, self.src.incdirs, self.include_cache)
+        pp = Preprocessor(macros, self.forced, self.src.incdirs, self.include_cache, self.late)
         try:
             info = {}
             toks = lex_file(path, info)
@@ -184,6 +206,8 @@ class Design(object):
         e.tested = res.tested
         e.defined = res.defined
         e.guards = res.guards
+        e.early = res.early
+        e.skipped = res.skipped
         e.units = units
         e.unit_typedefs = utd
         e.seconds = time.time() - t0
@@ -191,14 +215,47 @@ class Design(object):
         return e, False
 
     def build(self, progress=None):
-        """Parse everything (re-using cached results where valid) and link."""
+        """Parse everything and link, independent of file order.
+
+        Pass 1 reads the files in the given order.  Every `define seen anywhere is
+        then collected, and files that used or tested a macro before its `define was
+        read are parsed again with that definition (later passes re-use the cache for
+        every other file).  Module, interface, package and type references are only
+        resolved once all files are in, so their order never mattered.  Whatever is
+        still missing at the end is reported in ``warnings`` / ``undefined``."""
         t0 = time.time()
         if not self.cache and self.cache_dir:
             if progress is not None:
                 progress(0, 1, "loading cache")
             self.load_disk_cache()
+        reused_total = 0
+        passes = 0
+        for passes in range(1, 4):
+            entries, reused, files = self._one_pass(progress)
+            reused_total = reused
+            new_late = self._collect_late(entries)
+            if _late_key(new_late) == _late_key(self.late):
+                break
+            self.late = new_late
+        self.entries = entries
+        self.warnings = [(None, 0, w) for w in self.src.warnings] + self._open_errors
+        self.link()
+        live = set(files)
+        for p in list(self.cache):
+            if p not in live:
+                del self.cache[p]
+        if reused_total < len(entries) or passes > 1:
+            self.save_disk_cache()
+        self.stats = {"files": len(entries), "reused": reused_total, "passes": passes,
+                      "seconds": time.time() - t0, "units": len(self.units),
+                      "packages": len(self.packages), "undefined": len(self.undefined)}
+        if progress is not None:
+            progress(len(files), len(files), "")
+        return self.stats
+
+    def _one_pass(self, progress):
+        self._open_errors = []
         macros = self.initial_macros()
-        self.warnings = [(None, 0, w) for w in self.src.warnings]
         files = list(self.src.files) + [f for f in self.src.libfiles if f not in self.src.files]
         self.files = []
         reused = 0
@@ -221,20 +278,56 @@ class Design(object):
                 files.extend(extra)
                 total = len(files)
         self.final_macros = macros
-        self.entries = entries
-        self.link()
-        live = set(files)
-        for p in list(self.cache):
-            if p not in live:
-                del self.cache[p]
-        if reused < len(entries):
-            self.save_disk_cache()
-        self.stats = {"files": len(entries), "reused": reused,
-                      "seconds": time.time() - t0, "units": len(self.units),
-                      "packages": len(self.packages)}
-        if progress is not None:
-            progress(total, total, "")
-        return self.stats
+        return entries, reused, files
+
+    def _collect_late(self, entries):
+        """First definition of every macro, wherever it is: the parsed files (and the
+        headers they include) plus headers found by a folder scan that nothing
+        includes."""
+        late = {}
+        self.late_conflicts = {}
+
+        def add(name, m):
+            if name in self.forced:
+                return
+            old = late.get(name)
+            if old is None:
+                late[name] = m
+            elif (old.params, old.body) != (m.params, m.body):
+                self.late_conflicts.setdefault(name, [old]).append(m)
+
+        included = set()
+        for e in entries:
+            included.update(e.includes)
+            for name, locs in e.defined.items():
+                for (f, line, body, params) in locs:
+                    add(name, Macro(params, body, f, line))
+        self.lonely_headers = []
+        for h in getattr(self.src, "headers", []):
+            if h in included:
+                continue
+            try:
+                toks = self._header_tokens(h)
+            except OSError:
+                continue
+            found = False
+            for t in toks:
+                if t[0] == "define":
+                    name, params, body = t[1]
+                    add(name, Macro(params, body, h, t[2]))
+                    found = True
+            if found:
+                self.lonely_headers.append(h)
+        return late
+
+    def _header_tokens(self, path):
+        st = os.stat(path)
+        ent = self.include_cache.get(path)
+        if ent is not None and ent[0] == st.st_mtime and ent[1] == st.st_size:
+            return ent[2]
+        toks = lex_file(path)
+        self.include_cache[path] = (st.st_mtime, st.st_size, toks)
+        return toks
 
     def _library_lookup(self, entries, known):
         defined = set()
@@ -267,19 +360,49 @@ class Design(object):
         self.packages = {}
         self.unit_typedefs = []
         self.duplicates = {}
+        W = self.warnings
         for e in self.entries:
-            self.warnings.extend(e.warnings)
+            W.extend(e.warnings)
             self.unit_typedefs.extend(e.unit_typedefs)
             for u in e.units:
                 store = self.packages if u.kind == "package" else self.units
-                if u.name in store:
-                    self.duplicates.setdefault(u.name, []).append(u)
-                    self.warnings.append((u.file, u.line, "duplicate %s %s (first in %s)" % (
-                        u.kind, u.name, store[u.name].file)))
+                old = store.get(u.name)
+                if old is None:
+                    store[u.name] = u
                     continue
-                store[u.name] = u
+                # Same name twice.  An empty shell (stub / black box) loses to a real
+                # definition whatever the file order; otherwise the first one stays.
+                if _content(old) == 0 and _content(u) > 0:
+                    store[u.name] = u
+                    self.duplicates.setdefault(u.name, []).append(old)
+                else:
+                    self.duplicates.setdefault(u.name, []).append(u)
+        for name, others in self.duplicates.items():
+            used = self.units.get(name) or self.packages.get(name)
+            W.append((used.file, used.line, "%s %s is defined %d times: using %s:%d (%s); also in %s" % (
+                used.kind, name, len(others) + 1, short_path(used.file), used.line, _describe(used),
+                "; ".join("%s:%d (%s)" % (short_path(o.file), o.line, _describe(o)) for o in others))))
+
+        # macros used or tested before their `define (taken from a later file)
+        seen = set()
+        for e in self.entries:
+            for (name, how, f, line, df, dl) in e.early:
+                key = (name, f, how)
+                if key in seen:
+                    continue
+                seen.add(key)
+                what = "used" if how == "use" else "tested by `ifdef"
+                W.append((f, line, "`%s %s before its `define; took the one in %s:%d" % (
+                    name, what, short_path(df), dl)))
+        for name, defs in sorted(getattr(self, "late_conflicts", {}).items()):
+            if any(n == name for e in self.entries for (n, _h, _f, _l, _df, _dl) in e.early):
+                W.append((defs[0].file, defs[0].line, "`%s has %d different definitions; the first "
+                          "one (%s:%d) was used where a file read it early" % (
+                              name, len(defs), short_path(defs[0].file), defs[0].line)))
+
         interfaces = set(n for n, u in self.units.items() if u.kind == "interface")
         self.parents = {}
+        self.undefined = {}
         for u in self.units.values():
             for p in u.ports:
                 if p.dtype in interfaces and not p.is_interface:
@@ -289,8 +412,41 @@ class Design(object):
                         and self.lookup_typedef(p.dtype, u) is None and not p.packed:
                     # untyped/unknown: most likely an interface defined elsewhere
                     p.is_interface = True
+                if p.is_interface and p.dtype not in ("interface", "") and p.dtype not in interfaces:
+                    W.append((p.file or u.file, p.line or u.line,
+                              "port %s of %s: interface or type %s is not defined" % (p.name, u.name, p.dtype)))
+            for pkg in u.imports:
+                if pkg not in self.packages:
+                    W.append((u.file, u.line, "package %s (imported by %s) is not defined" % (pkg, u.name)))
             for inst in u.instances:
                 self.parents.setdefault(inst.type_name, set()).add(u.name)
+                if not inst.is_gate and inst.type_name not in GATES and inst.type_name not in self.units:
+                    self.undefined.setdefault(inst.type_name, []).append((u.name, inst))
+        for name, uses in sorted(self.undefined.items()):
+            parent, inst = uses[0]
+            more = "" if len(uses) == 1 else " and %d more place(s)" % (len(uses) - 1)
+            W.append((inst.file, inst.line, "no definition for module %s (instance %s in %s%s)" % (
+                name, inst.name, parent, more)))
+        for h in getattr(self, "lonely_headers", []):
+            W.append((h, 0, "header is not `included by any file; its `defines are only used "
+                            "where a macro would otherwise be undefined"))
+
+    def notes_for(self, u):
+        """Why a module may look different from what you expect: other definitions,
+        `ifdef regions that are switched off, warnings inside it."""
+        notes = []
+        for o in self.duplicates.get(u.name, []):
+            notes.append("another definition in %s:%d (%s) is not used" % (
+                short_path(o.file), o.line, _describe(o)))
+        for e in self.entries:
+            for (f, a, b, cond) in e.skipped:
+                if f == u.file and u.line <= a <= u.end_line:
+                    notes.append("lines %d-%d are switched off: they need `%s, which is false" % (
+                        a, b, cond.lstrip("(").rstrip(")") if cond else "?"))
+        for (f, line, msg) in self.warnings:
+            if f == u.file and u.line <= line <= u.end_line and " is defined " not in msg:
+                notes.append("line %d: %s" % (line, msg))
+        return notes
 
     # -- queries ---------------------------------------------------------------
     def unit(self, name):

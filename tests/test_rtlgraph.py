@@ -183,7 +183,9 @@ class TrickyTests(unittest.TestCase):
         self.assertEqual(insts["u_arr"].array, "[3:0]")
         self.assertEqual(insts["b1"].type_name, "bufif1")
         self.assertIn(r"\u_reg[0]", insts)
-        self.assertEqual(self.d.warnings, [])
+        # the only complaints are the two cells this file deliberately leaves undefined
+        self.assertEqual(sorted(self.d.undefined), ["CELL_X1", r"\esc$name[0]"])
+        self.assertEqual(len(self.d.warnings), 2)
 
     def test_type_parameter_width(self):
         d = self.d
@@ -284,6 +286,94 @@ class GeneratorTests(unittest.TestCase):
             self.assertEqual(errors, [], r.stdout)
         finally:
             shutil.rmtree(tmp)
+
+
+class OrderTests(unittest.TestCase):
+    """Results must not depend on the order files are read in."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def write(self, rel, text):
+        p = os.path.join(self.tmp, rel)
+        if not os.path.isdir(os.path.dirname(p)):
+            os.makedirs(os.path.dirname(p))
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+    def build(self, args, forced=None):
+        d = Design(parse_args(args, base=self.tmp))
+        d.forced.update(forced or {})
+        d.build()
+        return d
+
+    def summary(self, d):
+        out = {}
+        for name, u in d.units.items():
+            env = d.param_env(u)
+            out[name] = ([(p.name, d.port_width(u, p, env)) for p in u.ports],
+                         [(i.name, i.type_name) for i in u.instances])
+        return out
+
+    def test_example_design_any_order(self):
+        src = parse_args(["-f", "files.f"], base=EXAMPLES)
+        fwd = Design(src)
+        fwd.build()
+        rev_src = parse_args(["-f", "files.f"], base=EXAMPLES)
+        rev_src.files.reverse()
+        rev = Design(rev_src)
+        rev.build()
+        self.assertEqual(self.summary(fwd), self.summary(rev))
+
+    def test_macro_used_before_define(self):
+        top = self.write("top.sv", "module top (input logic [`W-1:0] a);\n  leaf #(.N(`W)) u (.a(a));\nendmodule\n")
+        leaf = self.write("leaf.sv", "`define W 8\nmodule leaf #(parameter N=4) (input logic [N-1:0] a);\nendmodule\n")
+        a = self.build([leaf, top])
+        b = self.build([top, leaf])
+        self.assertEqual(self.summary(a), self.summary(b))
+        self.assertEqual(self.summary(b)["top"][0], [("a", 8)])
+        self.assertTrue(any("`W used before its `define" in w[2] for w in b.warnings))
+        self.assertEqual(b.stats["passes"], 2)
+        again = b.build()                       # everything cached now
+        self.assertEqual(again["reused"], again["files"])
+
+    def test_ifdef_in_header_nobody_includes(self):
+        self.write("cfg.svh", "`define USE_LEAF\n")
+        self.write("core.sv", "module core;\n`ifdef USE_LEAF\n  leaf u_a ();\n`endif\nendmodule\n"
+                              "module leaf; endmodule\n")
+        d = self.build([self.tmp])
+        self.assertEqual([i.name for i in d.units["core"].instances], ["u_a"])
+        # a forced undef still wins
+        d = self.build([self.tmp], {"USE_LEAF": None})
+        self.assertEqual(d.units["core"].instances, [])
+        self.assertTrue(any("switched off" in n for n in d.notes_for(d.units["core"])))
+
+    def test_include_guard_not_borrowed(self):
+        self.write("inc/defs.svh", "`ifndef DEFS_SVH\n`define DEFS_SVH\n`define W 4\n`endif\n")
+        a = self.write("a.sv", '`include "defs.svh"\nmodule a (input logic [`W-1:0] x); endmodule\n')
+        b = self.write("b.sv", '`include "defs.svh"\nmodule b (input logic [`W-1:0] x); endmodule\n')
+        d = self.build([a, b, "+incdir+" + os.path.join(self.tmp, "inc")])
+        env = {}
+        self.assertEqual([d.port_width(d.units[m], d.units[m].ports[0], env) for m in ("a", "b")], [4, 4])
+        self.assertEqual(d.warnings, [])
+
+    def test_stub_loses_to_real_module(self):
+        self.write("aa_stub.sv", "module core (input logic clk);\nendmodule\n")
+        self.write("rtl/core.sv", "module core (input logic clk);\n  leaf u_a (.clk(clk));\nendmodule\n"
+                                  "module leaf (input logic clk); endmodule\n")
+        d = self.build([self.tmp])
+        self.assertEqual([i.name for i in d.units["core"].instances], ["u_a"])
+        self.assertTrue(any("defined 2 times" in w[2] for w in d.warnings))
+
+    def test_undefined_module_flagged(self):
+        top = self.write("top.sv", "module top;\n  ghost u_g ();\nendmodule\n")
+        d = self.build([top])
+        self.assertEqual(list(d.undefined), ["ghost"])
+        self.assertTrue(any("no definition for module ghost" in w[2] for w in d.warnings))
 
 
 class HeadlessTests(unittest.TestCase):

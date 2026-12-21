@@ -73,6 +73,8 @@ def _print_detail(d, name, out=sys.stdout):
         return 1
     env = d.param_env(u)
     out.write("%s %s  (%s:%d)\n" % (u.kind, u.name, short_path(u.file), u.line))
+    for n in d.notes_for(u):
+        out.write("  note: %s\n" % n)
     if not u.instances:
         out.write("  no instances\n")
     for inst in u.instances:
@@ -93,6 +95,8 @@ def _print_detail(d, name, out=sys.stdout):
         wn = max(len(p.name) for p in pins)
         for p in pins:
             w = p.width_label()
+            if w.startswith("["):
+                w = w[1:-1]
             arrow = {"input": "<-", "output": "->", "inout": "<>"}.get(p.direction, "--")
             out.write("      %-9s %-*s %-6s %s %s\n" % (
                 p.direction, wn, p.name, ("[%s]" % w) if w else "", arrow,
@@ -179,11 +183,13 @@ def main(argv=None):
     for u in opts.undef:
         d.forced[u] = None
     stats = d.build()
-    sys.stderr.write("rtlgraph: %d files, %d units, %d packages, %d warnings, %.2fs\n" % (
-        stats["files"], stats["units"], stats["packages"], len(d.warnings), stats["seconds"]))
+    sys.stderr.write("rtlgraph: %d files, %d units, %d packages, %d warnings, %.2fs%s%s\n" % (
+        stats["files"], stats["units"], stats["packages"], len(d.warnings), stats["seconds"],
+        ", %d undefined modules" % stats["undefined"] if stats["undefined"] else "",
+        "" if opts.warnings or not d.warnings else " (--warnings to list them)"))
     if opts.warnings:
         for f, line, msg in d.warnings:
-            sys.stderr.write("  %s:%d: %s\n" % (f or "-", line, msg))
+            sys.stderr.write("  %s:%d: %s\n" % (short_path(f) if f else "-", line, msg))
     rc = 0
     if opts.tree is not None:
         tops = [opts.tree] if opts.tree else [u.name for u in d.tops()]
