@@ -137,6 +137,9 @@ def main(argv=None):
     ap.add_argument("--detail", metavar="MODULE",
                     help="print instances with each pin's connection, and the internal logic")
     ap.add_argument("--defines", action="store_true", help="list macros used by the design and exit")
+    ap.add_argument("--check", nargs="?", const="", metavar="MODULE",
+                    help="scan the source of MODULE (or of every module) for lines that look like "
+                         "instances but were not read, and say why")
     ap.add_argument("--gen", metavar="MODULE", help="generate structs/interface/helpers and exit")
     ap.add_argument("--what", default="all",
                     help="comma list for --gen: " + ",".join(k for k, _ in GENERATORS) + " (default all)")
@@ -153,7 +156,8 @@ def main(argv=None):
         rest += ["--skip", sk]
 
     headless = opts.headless or os.environ.get("RTLGRAPH_HEADLESS", "") not in ("", "0")
-    batch = opts.tree is not None or opts.ports or opts.defines or opts.gen or opts.detail
+    batch = (opts.tree is not None or opts.ports or opts.defines or opts.gen or opts.detail
+             or opts.check is not None)
     if not batch and not headless:
         try:
             from .gui import run
@@ -210,6 +214,21 @@ def main(argv=None):
         rc |= _print_ports(d, opts.ports)
     if opts.detail:
         rc |= _print_detail(d, opts.detail)
+    if opts.check is not None:
+        names = [opts.check] if opts.check else sorted(d.units)
+        total = 0
+        for name in names:
+            u = d.units.get(name)
+            if u is None:
+                print("no such module: %s" % name)
+                rc = 1
+                continue
+            miss = d.check_instances(u)
+            total += len(miss)
+            for (line, typ, inst, reason) in miss:
+                print("%s:%d: %s %s (in %s) looks like an instance but isn't shown: %s" % (
+                    short_path(u.file), line, typ, inst, name, reason))
+        print("%d possible missed instance(s) in %d module(s) checked" % (total, len(names)))
     if opts.defines:
         for r in d.defines_table():
             print("%-28s %-10s %-6s tested:%-3d %s" % (

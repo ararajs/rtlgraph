@@ -89,6 +89,7 @@ python -m rtlgraph -f files.f --tree                 # same, explicitly
 python -m rtlgraph -f files.f --ports sync_fifo      # parameters and ports
 python -m rtlgraph -f files.f --detail soc_top       # every instance's pin connections + internal logic
 python -m rtlgraph -f files.f --defines              # macros and their state
+python -m rtlgraph -f files.f --check                # instances in the source that weren't read, and why
 python -m rtlgraph -f files.f --gen sync_fifo --out gen/ --what pkg,intf,if2wire
 python -m rtlgraph -f files.f --undef HAS_DEBUG --tree
 ```
@@ -113,7 +114,9 @@ It is not a full SystemVerilog compiler. A preprocessor handles `` `define `` (w
 
 File order doesn't matter. All files are read first, and only then are instances matched to modules, interfaces, packages and types. Macros carry from one file to the next as in a single compilation unit. If a file uses or `` `ifdef ``s a macro before its `` `define `` has been read, that file is parsed again with the definition from wherever it is, and you get a warning saying so. That includes headers in a scanned folder that nothing `` `include ``s. A file never borrows a macro it defines itself, so include guards behave normally, and macros you force on or off in the Defines tab always win. If a module is defined twice and one copy is an empty stub or black box, the real one is used. Anything still missing at the end, like a module, interface, package or macro with no definition, is listed in the warnings (`--warnings`, or the Files tab). `--detail` and the Ports tab also note other copies of a module and any `` `ifdef `` regions inside it that are switched off.
 
-Widths are worked out from parameter values and package constants, including `$clog2` and parameter overrides on instances. It does not elaborate generate loops, so an instance inside a `for` generate is drawn once and tagged with the block name. Connections are shown as written, and nets are matched by name, so `a[3]` and `a[5]` count as the same net `a` when highlighting.
+Widths are worked out from parameter values and package constants, including `$clog2` and parameter overrides on instances. It does not elaborate generate loops, so an instance inside a `for` generate is drawn once, tagged with the block name and `[*]` (e.g. `gen:g_lane[*]`) to show it repeats.
+
+If some instances seem to be missing, run `--check`. It scans each module's source for lines that look like instances but weren't read, and gives the reason. The usual reasons are an `` `ifdef `` that's switched off, or a macro that isn't defined. A call to an undefined macro like `` `ASSERT(...) `` or `` `FF(...) `` is left out with a warning. It's never mistaken for an instance and never swallows the next line. `--detail` and the Ports tab show the same notes for one module. `bind` statements are skipped on purpose: the instance they add belongs to the target module, not to the module where the `bind` sits. Connections are shown as written, and nets are matched by name, so `a[3]` and `a[5]` count as the same net `a` when highlighting.
 
 ## Tests
 

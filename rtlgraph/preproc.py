@@ -420,8 +420,18 @@ class Preprocessor(object):
                 # macro usage
                 mac = self._lookup_late(name, True, line, "use")
                 if mac is None:
+                    args, putback = self._read_macro_args()
+                    if args is not None:
+                        # `NAME(...) we know nothing about: leave the whole call out.  Kept
+                        # in, it reads like an instance and swallows the next statement.
+                        res.warnings.append((self.cur_file, line,
+                                             "undefined macro `%s(...) left out" % name))
+                        continue
                     res.warnings.append((self.cur_file, line, "undefined macro `%s" % name))
                     append(("id", "`" + name, line, self.cur_ctx))
+                    if putback is not None:
+                        self.stack.append([[putback], 0, self.cur_file, None, False,
+                                           self.stack[-1][5] if self.stack else 0])
                     continue
                 depth = self.stack[-1][5] + 1 if self.stack else 1
                 if depth > self.MAX_DEPTH:

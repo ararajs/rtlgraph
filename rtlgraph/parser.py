@@ -80,6 +80,10 @@ KEYWORDS = frozenset((
     "wor xnor xor"
 ).split())
 
+# Reserved only inside config blocks; fine as module / instance names elsewhere.
+CONFIG_ONLY = frozenset(("cell", "design", "instance", "library", "liblist", "use", "incdir",
+                         "include"))
+
 OPEN = {"(": ")", "[": "]", "{": "}", "'{": "}"}
 CLOSE = frozenset((")", "]", "}"))
 
@@ -137,6 +141,7 @@ class Parser(object):
         self.units = []
         self.unit_typedefs = []   # $unit scope typedefs
         self.file_imports = []    # $unit scope imports (apply to later units)
+        self.loop_next = False    # a generate `for` header was just read
         self.warnings = []
 
     # -- token helpers ----------------------------------------------------
@@ -763,7 +768,8 @@ class Parser(object):
                 if self.s(i) == ":":
                     label = self.s(i + 1)
                     i += 2
-                frames.append(["begin", label])
+                frames.append(["begin", label, self.loop_next])
+                self.loop_next = False
                 done = False
             elif s == "end":
                 i += 1
@@ -774,6 +780,8 @@ class Parser(object):
                 if frames:
                     frames.pop()
             elif s in ("if", "for", "while"):
+                if s == "for":
+                    self.loop_next = True
                 i += 1
                 if self.s(i) == "(":
                     i = self.match_group(i)
@@ -797,7 +805,7 @@ class Parser(object):
                 i = self.parse_gate(unit, i, frames)
             elif s in NET_TYPES or s in DATA_TYPES or s in DECL_PREFIX:
                 i = self.parse_data_decl(unit, i, is_iface)
-            elif s in KEYWORDS:
+            elif s in KEYWORDS and s not in CONFIG_ONLY:
                 i = self.skip_to_semi(i)
             elif self.s(i + 1) == ":" and self.k(i + 1) == "op":
                 # statement / block label
@@ -805,19 +813,27 @@ class Parser(object):
                     i += 2
                     label = s
                     i += 1
-                    frames.append(["begin", label])
+                    frames.append(["begin", label, self.loop_next])
+                    self.loop_next = False
                     done = False
                 else:
                     i += 2
                     done = False
             else:
                 i = self.parse_instance_or_decl(unit, i, frames, is_iface)
+            if done:
+                self.loop_next = False
             if done and frames and frames[-1][0] == "case" and frames[-1][1] == "item":
                 frames[-1][1] = "label"
         return i
 
     def gen_path(self, frames):
-        return ".".join(f[1] or "gen" for f in frames if f[0] == "begin")
+        """Generate-block path; '[*]' marks a for-loop body (repeated per iteration)."""
+        parts = [(f[1] or "gen") + ("[*]" if len(f) > 2 and f[2] else "")
+                 for f in frames if f[0] == "begin"]
+        if self.loop_next:          # loop body without begin/end
+            parts.append("for[*]")
+        return ".".join(parts)
 
     def parse_instance_or_decl(self, unit, i, frames, is_iface):
         toks = self.toks
@@ -838,7 +854,7 @@ class Parser(object):
             else:
                 params = [(None, self.s(j))]
                 j += 1
-        if self.k(j) == "id" and self.s(j) not in KEYWORDS:
+        if self.k(j) == "id" and (self.s(j) not in KEYWORDS or self.s(j) in CONFIG_ONLY):
             # instance name, optional array dims, then '('
             k = j + 1
             while self.s(k) == "[":
@@ -849,7 +865,7 @@ class Parser(object):
                 return self.skip_to_semi(j)
             return self.parse_data_decl(unit, start, is_iface)
         if self.s(j) == "(" and not is_inst and self.k(start) == "id" and start == i \
-                and "::" not in type_name:
+                and "::" not in type_name and not type_name.startswith("`"):
             # nameless UDP instance:  my_udp (o, a, b);
             return self.parse_instances(unit, type_name, params, j, frames, False)
         if self.s(j) == "[" and not is_inst:
@@ -892,6 +908,11 @@ class Parser(object):
                 continue
             if self.s(j) == ";":
                 return j + 1
+            # no ';' (often a macro that ends with one): don't eat the next statement
+            if self.k(j) == "id":
+                f, line, _c = self.loc(j - 1)
+                self.warnings.append((f, line, "missing ';' after instance %s" % name))
+                return j
             return self.skip_to_semi(j)
         return n
 

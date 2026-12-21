@@ -3,13 +3,14 @@
 import hashlib
 import os
 import pickle
+import re
 import time
 import traceback
 
 from .expr import dim_size, evaluate
 from .filelist import SourceSet
 from .lexer import lex_file
-from .parser import GATES, parse_tokens
+from .parser import CONFIG_ONLY, GATES, KEYWORDS, parse_tokens
 from .preproc import Macro, NOT_FORCED, Preprocessor, macro_key
 from .view import short_path
 
@@ -43,6 +44,22 @@ def split_type_dims(text):
             if depth == 0:
                 dims.append(cur)
     return "".join(core).strip(), dims
+
+
+_COMMENTS = re.compile(r'"(?:\\.|[^"\\\n])*"|/\*[\s\S]*?\*/|//[^\n]*'
+                       r'|`define(?:[^\n\\]|\\\r?\n|\\.)*')   # macro bodies too
+# statement start: <type> [#(...)] <name> [dims] (
+_INST_LIKE = re.compile(
+    r"(?:^|;)[ \t]*(?:\(\*[^*]*\*\)\s*)?"
+    r"(?P<type>\\\S+|`?[A-Za-z_][\w$]*(?:::[A-Za-z_][\w$]*)?)"
+    r"(?:\s*#\s*(?:\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)|[\w`$.']+)\s*|\s+)"
+    r"(?P<name>\\\S+(?=\s)|[A-Za-z_][\w$]*)\s*(?:\[[^\]]*\]\s*)*\(", re.M)
+
+
+def _blank_comments(text):
+    """Comments, strings and `define bodies -> spaces (newlines kept, so line
+    numbers stay)."""
+    return _COMMENTS.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
 
 
 def _late_key(late):
@@ -247,6 +264,7 @@ class Design(object):
                 break
             self.late = new_late
         self.entries = entries
+        self._src_cache = {}            # source text for check_instances, re-read per build
         self.warnings = [(None, 0, w) for w in self.src.warnings] + self._open_errors
         self.link()
         live = set(files)
@@ -454,6 +472,47 @@ class Design(object):
             W.append((h, 0, "header is not `included by any file; its `defines are only used "
                             "where a macro would otherwise be undefined"))
 
+    def check_instances(self, u):
+        """Lines in u's source that look like instances but were not read.
+        Returns [(line, type, name, reason)].  A second, independent look at the
+        text, to catch parser gaps and code that is switched off."""
+        if u.kind not in ("module", "program", "interface") or not u.file:
+            return []
+        cache = self.__dict__.setdefault("_src_cache", {})
+        lines = cache.get(u.file)
+        if lines is None:
+            try:
+                with open(u.file, "r", encoding="utf-8", errors="replace") as f:
+                    lines = _blank_comments(f.read()).split("\n")
+            except OSError:
+                lines = []
+            cache[u.file] = lines
+        if not lines or u.end_line < u.line:
+            return []
+        first = u.line
+        body = "\n".join(lines[first - 1:u.end_line])
+        have = set(i.name for i in u.instances)
+        skipped = [(a, b, c) for e in self.entries for (f, a, b, c) in e.skipped if f == u.file]
+        found = []
+        for m in _INST_LIKE.finditer(body):
+            typ, name = m.group("type"), m.group("name")
+            if name in have or typ in KEYWORDS and typ not in CONFIG_ONLY or name in KEYWORDS \
+                    and name not in CONFIG_ONLY or typ in ("module", "macromodule", "interface",
+                                                             "program", "bind"):
+                continue
+            line = first + body.count("\n", 0, m.start("name"))
+            if line == u.line:
+                continue                      # the module header itself
+            reason = ""
+            for (a, b, c) in skipped:
+                if a <= line <= b:
+                    reason = "switched off: needs `%s" % (c.strip("()") or "?")
+                    break
+            if not reason and typ.startswith("`"):
+                reason = "the type comes from macro %s" % typ
+            found.append((line, typ, name, reason or "not read by the parser"))
+        return found
+
     def notes_for(self, u):
         """Why a module may look different from what you expect: other definitions,
         `ifdef regions that are switched off, warnings inside it."""
@@ -469,6 +528,9 @@ class Design(object):
         for (f, line, msg) in self.warnings:
             if f == u.file and u.line <= line <= u.end_line and " is defined " not in msg:
                 notes.append("line %d: %s" % (line, msg))
+        for (line, typ, name, reason) in self.check_instances(u):
+            notes.append("line %d: %s %s looks like an instance but isn't shown (%s)" % (
+                line, typ, name, reason))
         return notes
 
     # -- queries ---------------------------------------------------------------

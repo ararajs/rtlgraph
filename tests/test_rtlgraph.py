@@ -177,7 +177,7 @@ class TrickyTests(unittest.TestCase):
         u = self.d.units["tricky_top"]
         insts = dict((i.name, i) for i in u.instances)
         self.assertEqual(insts["u_leaf_big"].gen, "g_big")
-        self.assertEqual(insts["u_leaf"].gen, "g_arr")
+        self.assertEqual(insts["u_leaf"].gen, "g_arr[*]")   # for-loop body
         self.assertEqual(insts["u_case_wide"].gen, "g_wide")
         self.assertIn("u_inst0", insts)              # from a macro with `` pasting
         self.assertEqual(insts["u_arr"].array, "[3:0]")
@@ -405,6 +405,72 @@ class OrderTests(unittest.TestCase):
         d = self.build([top])
         self.assertEqual(list(d.undefined), ["ghost"])
         self.assertTrue(any("no definition for module ghost" in w[2] for w in d.warnings))
+
+
+class MissingInstanceTests(unittest.TestCase):
+    """Every instance in the source should be read, or explained."""
+
+    SRC = """module top (input logic clk, input logic rst_n, input logic [7:0] d, output logic [7:0] q);
+  logic [7:0] a, b;
+  `FF(a, d, clk, rst_n)
+  leaf u_after_ff (.i(a), .o(b));
+  `ASSERT(a_known, !$isunknown(a), clk, !rst_n)
+  leaf u_after_assert (.i(b), .o(q));
+  `define MK(n) leaf u_``n (.i(a), .o());
+  `MK(m0)
+  for (genvar k = 0; k < 4; k++) begin : g_k
+    leaf u_loop (.i(a), .o());
+  end
+  for (genvar j = 0; j < 2; j++) leaf u_loop2 (.i(a), .o());
+  cell u_cell (.i(a));
+  bind leaf checker_m u_chk (.*);
+  (* keep *) leaf
+    #(.W(8))
+    u_attr (.i(a), .o());
+  leaf u_two_a (.i(a), .o()), u_two_b (.i(b), .o());
+  property p; @(posedge clk) a |-> b; endproperty
+  assert property (p);
+`ifdef USE_EXTRA
+  leaf u_extra (.i(a), .o());
+`endif
+  leaf u_last (.i(a), .o());
+endmodule
+module leaf #(parameter W = 8) (input logic [W-1:0] i, output logic [W-1:0] o); assign o = i; endmodule
+module cell (input logic [7:0] i); endmodule
+"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp()
+        cls.path = os.path.join(cls.tmp, "top.sv")
+        with open(cls.path, "w") as f:
+            f.write(cls.SRC)
+        cls.d = Design(parse_args([cls.path]))
+        cls.d.build()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def test_all_instances_read(self):
+        names = [i.name for i in self.d.units["top"].instances]
+        self.assertEqual(names, ["u_after_ff", "u_after_assert", "u_m0", "u_loop", "u_loop2", "u_cell",
+                                 "u_attr", "u_two_a", "u_two_b", "u_last"])
+
+    def test_undefined_macro_calls_reported_not_instantiated(self):
+        msgs = [w[2] for w in self.d.warnings]
+        self.assertIn("undefined macro `FF(...) left out", msgs)
+        self.assertNotIn("`FF", self.d.undefined)
+
+    def test_loop_marker(self):
+        gen = dict((i.name, i.gen) for i in self.d.units["top"].instances)
+        self.assertEqual(gen["u_loop"], "g_k[*]")
+        self.assertEqual(gen["u_loop2"], "for[*]")
+        self.assertEqual(gen["u_last"], "")
+
+    def test_check_explains_switched_off(self):
+        miss = self.d.check_instances(self.d.units["top"])
+        self.assertEqual([(m[2], m[3]) for m in miss], [("u_extra", "switched off: needs `USE_EXTRA")])
 
 
 class HeadlessTests(unittest.TestCase):
