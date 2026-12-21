@@ -58,41 +58,48 @@ class SkipList(object):
                     # a path pattern: absolute, relative to this list's folder ('..' allowed)
                     full = os.path.normpath(os.path.join(base, pat.lstrip("/")))
                     pat = os.path.normcase(full).replace("\\", "/")
-                self.rules.append((base, pat, dir_only, anchored))
+                self.rules.append((base, pat, dir_only, anchored, line, path))
         return True
 
     def matches(self, path, is_dir=False):
+        return self.rule_for(path, is_dir) is not None
+
+    def rule_for(self, path, is_dir=False):
+        """The rule that skips ``path`` as 'line' (from list), or None."""
         if not self.rules:
-            return False
+            return None
         p = os.path.normpath(os.path.abspath(path))
         pn = os.path.normcase(p).replace("\\", "/")
-        for base, pat, dir_only, anchored in self.rules:
+        for base, pat, dir_only, anchored, text, lst in self.rules:
+            hit = False
             if anchored:
                 cand = pn
                 first = True
                 while True:
                     if fnmatch.fnmatchcase(cand, pat) and not (dir_only and first and not is_dir):
-                        return True
+                        hit = True
+                        break
                     parent = cand.rsplit("/", 1)[0]
                     if parent == cand or not parent:
                         break
                     cand = parent
                     first = False
-                continue
-            try:
-                rel = os.path.relpath(p, base)
-            except ValueError:   # another drive
-                continue
-            if rel.startswith(".."):
-                continue
-            parts = rel.replace(os.sep, "/").split("/")
-            last = len(parts) - 1
-            for k, part in enumerate(parts):
-                if fnmatch.fnmatch(part, pat):
-                    if dir_only and k == last and not is_dir:
-                        continue
-                    return True
-        return False
+            else:
+                try:
+                    rel = os.path.relpath(p, base)
+                except ValueError:   # another drive
+                    continue
+                if rel.startswith(".."):
+                    continue
+                parts = rel.replace(os.sep, "/").split("/")
+                last = len(parts) - 1
+                for k, part in enumerate(parts):
+                    if fnmatch.fnmatch(part, pat) and not (dir_only and k == last and not is_dir):
+                        hit = True
+                        break
+            if hit:
+                return "'%s' in %s" % (text, lst)
+        return None
 
     def module_skipped(self, name):
         return any(fnmatch.fnmatchcase(name, g) for g in self.modules)
@@ -110,17 +117,22 @@ class SourceSet(object):
         self.headers = []      # headers found by folder scans (macro sources)
         self.skip = SkipList()
         self.skipped = []      # files left out because of the skip list
+        self.src_ext = list(SOURCE_EXT)   # +srcext+ adds more, for folder scans
+        self.scanned = []      # folders given to scan
         self.warnings = []
 
     def add_file(self, path):
         p = os.path.normpath(os.path.abspath(path))
-        if p not in self._seen():
+        real = os.path.normcase(os.path.realpath(p))
+        seen = self._seen()
+        if real not in seen:       # the same file reached through a link counts once
             self.files.append(p)
+            seen.add(real)
 
     def _seen(self):
         s = getattr(self, "_seen_set", None)
-        if s is None or len(s) != len(self.files):
-            s = set(self.files)
+        if s is None:
+            s = set(os.path.normcase(os.path.realpath(f)) for f in self.files)
             self._seen_set = s
         return s
 
@@ -130,9 +142,25 @@ class SourceSet(object):
             self.incdirs.append(d)
 
     def add_dir(self, d):
-        """Scan a directory recursively for sources; header dirs become incdirs."""
+        """Scan a directory recursively (no depth limit) for sources.  Symlinked
+        folders are followed, each real folder once, so link loops can't hang it.
+        Header folders become incdirs; folders that can't be read are reported."""
+        d = os.path.normpath(os.path.abspath(d))
+        self.scanned.append(d)
         found = []
-        for root, dirs, files in os.walk(d):
+        visited = set()
+        exts = tuple(e.lower() for e in self.src_ext)
+
+        def walk_error(err):
+            self.warnings.append("cannot read folder %s: %s" % (
+                getattr(err, "filename", "?"), getattr(err, "strerror", None) or err))
+
+        for root, dirs, files in os.walk(d, followlinks=True, onerror=walk_error):
+            real = os.path.normcase(os.path.realpath(root))
+            if real in visited:         # a link back up the tree, or a second link to it
+                dirs[:] = []
+                continue
+            visited.add(real)
             if SKIP_FILE in files:
                 self.skip.load(os.path.join(root, SKIP_FILE))
             keep = []
@@ -147,7 +175,7 @@ class SourceSet(object):
             has_hdr = False
             for f in sorted(files):
                 low = f.lower()
-                if low.endswith(SOURCE_EXT):
+                if low.endswith(exts):
                     found.append(os.path.join(root, f))
                 elif low.endswith(HEADER_EXT):
                     has_hdr = True
@@ -162,6 +190,54 @@ class SourceSet(object):
         for f in found:
             self.add_file(f)
 
+    def explain(self, path):
+        """Plain-language answer to 'was this file read, and if not, why?'"""
+        p = os.path.normpath(os.path.abspath(path))
+        real = os.path.normcase(os.path.realpath(p))
+        if not os.path.exists(p):
+            return "not found: %s" % p
+        for k, f in enumerate(self.files):
+            if os.path.normcase(os.path.realpath(f)) == real:
+                how = "" if os.path.normcase(f) == os.path.normcase(p) else " (as %s)" % f
+                return "read: source file %d of %d%s" % (k + 1, len(self.files), how)
+        if real in set(os.path.normcase(os.path.realpath(f)) for f in self.libfiles):
+            return "read: library file (-v)"
+        rule = self.skip.rule_for(p, os.path.isdir(p))
+        if rule:
+            return "not read: skipped by %s" % rule
+        low = p.lower()
+        if low.endswith(HEADER_EXT):
+            return ("not read as a source: it's a header (%s). Headers are read when a file "
+                    "`includes them, and their `defines are used as a fallback" % os.path.splitext(p)[1])
+        if not low.endswith(tuple(e.lower() for e in self.src_ext)):
+            ext = os.path.splitext(p)[1]
+            return "not read: '%s' is not a source extension (%s). Add it with +srcext+%s" % (
+                ext or "(none)", " ".join(self.src_ext), ext or ".ext")
+        inside = None
+        for d in self.scanned:
+            try:
+                rel = os.path.relpath(p, d)
+            except ValueError:
+                continue
+            if not rel.startswith(".."):
+                inside = (d, rel)
+                break
+        if inside is None:
+            return ("not read: it is not inside any folder that was scanned (%s) and not in a "
+                    "filelist" % (", ".join(self.scanned) or "none"))
+        d, rel = inside
+        parts = rel.replace(os.sep, "/").split("/")
+        cur = d
+        for part in parts[:-1]:
+            cur = os.path.join(cur, part)
+            if part.startswith("."):
+                return "not read: folder '%s' starts with a dot, and those are skipped" % cur
+            r = self.skip.rule_for(cur, True)
+            if r:
+                return "not read: folder %s is skipped by %s" % (cur, r)
+            if not os.access(cur, os.R_OK | os.X_OK):
+                return "not read: folder %s can't be opened (permissions)" % cur
+        return "not read, and no rule explains it; please report this"
 
     def apply_skip(self):
         """Drop skipped files (rules from lists loaded after a file was added count too)."""
@@ -211,6 +287,14 @@ def parse_args(args, base=None, src=None, depth=0):
         base = os.getcwd()
     if depth == 0:
         src.skip.load(os.path.join(os.getcwd(), SKIP_FILE))
+        # +srcext+ affects folder scans, so apply it before any folder is scanned
+        for a in args:
+            if a.startswith("+srcext+"):
+                for e in a[len("+srcext+"):].split("+"):
+                    if e:
+                        e = e if e.startswith(".") else "." + e
+                        if e.lower() not in [x.lower() for x in src.src_ext]:
+                            src.src_ext.append(e)
     i = 0
     n = len(args)
     while i < n:
@@ -243,6 +327,14 @@ def parse_args(args, base=None, src=None, depth=0):
                 if d:
                     k, _, v = d.partition("=")
                     src.defines[k] = v
+            i += 1
+            continue
+        if a.startswith("+srcext+"):
+            for e in a[len("+srcext+"):].split("+"):
+                if e:
+                    e = e if e.startswith(".") else "." + e
+                    if e.lower() not in [x.lower() for x in src.src_ext]:
+                        src.src_ext.append(e)
             i += 1
             continue
         if a.startswith("+libext+"):

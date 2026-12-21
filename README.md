@@ -17,6 +17,8 @@ python -m rtlgraph rtl/ +incdir+rtl/include +define+FPGA --top soc_top
 
 Run it from the folder that holds the `rtlgraph` package, put that folder on `PYTHONPATH`, or use `python /path/to/run_rtlgraph.py` from anywhere. Sources are given the way you give them to a simulator: files, folders (scanned recursively), `-f`/`-F` filelists, `+incdir+`, `-I`, `+define+`, `-D`, `-y` library folders with `+libext+`, and `-v` library files. Environment variables like `$PROJ_ROOT` work inside filelists. You can also open files, a filelist or a folder from the File menu.
 
+A folder is scanned all the way down, with no depth limit. Symlinked folders are followed too, each real folder only once, so a link that points back up the tree can't loop. The scan reads `.sv .v .svp .vp .vg .vo .svi .sva` files. Headers (`.svh`, `.vh`, …) are read when something `` `include ``s them. Folders whose names start with a dot are skipped, and so is anything in `.rtlgraphignore` (see below). To scan other extensions, add `+srcext+.vs+.vlib`. If a file you expect isn't showing up, ask: `--why path/to/file.sv` says whether it was read, and if not, exactly what stopped it. Folders that can't be opened are listed in the warnings.
+
 ## Finding your way around
 
 The canvas shows the current module as a large frame with its ports on the outside. Inputs are on the left, outputs on the right, interface ports in green. Each instance inside is a box with its own pins, and the grey text next to each pin is what it is connected to.

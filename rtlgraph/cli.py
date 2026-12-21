@@ -137,6 +137,9 @@ def main(argv=None):
     ap.add_argument("--detail", metavar="MODULE",
                     help="print instances with each pin's connection, and the internal logic")
     ap.add_argument("--defines", action="store_true", help="list macros used by the design and exit")
+    ap.add_argument("--why", action="append", default=[], metavar="FILE",
+                    help="say whether FILE is read, and if not, why (skip rule, extension, "
+                         "hidden folder, outside the scanned folders...)")
     ap.add_argument("--check", nargs="?", const="", metavar="MODULE",
                     help="scan the source of MODULE (or of every module) for lines that look like "
                          "instances but were not read, and say why")
@@ -157,7 +160,7 @@ def main(argv=None):
 
     headless = opts.headless or os.environ.get("RTLGRAPH_HEADLESS", "") not in ("", "0")
     batch = (opts.tree is not None or opts.ports or opts.defines or opts.gen or opts.detail
-             or opts.check is not None)
+             or opts.check is not None or opts.why)
     if not batch and not headless:
         try:
             from .gui import run
@@ -185,6 +188,12 @@ def main(argv=None):
                 opts.force.append("%s=%s" % (k, v))
 
     src = parse_args(rest)
+    if opts.why:
+        for w in opts.why:
+            print("%s: %s" % (w, src.explain(w)))
+        if not (opts.tree is not None or opts.ports or opts.defines or opts.gen or opts.detail
+                or opts.check is not None):
+            return 0
     d = Design(src, None if opts.no_cache else default_cache_dir())
     for f in opts.force:
         k, _, v = f.partition("=")

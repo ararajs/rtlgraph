@@ -400,6 +400,53 @@ class OrderTests(unittest.TestCase):
         d = self.build([self.tmp])
         self.assertTrue(any("`W is defined 2 times with different values" in w[2] for w in d.warnings))
 
+    def link_dir(self, target, link):
+        """Symlink a folder; on Windows without the privilege use a junction."""
+        try:
+            os.symlink(target, link, target_is_directory=True)
+            return True
+        except (OSError, NotImplementedError):
+            if os.name == "nt":
+                r = subprocess.run(["cmd", "/c", "mklink", "/J", link, target],
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return r.returncode == 0
+            return False
+
+    def unlink_dir(self, link):
+        if os.path.islink(link):
+            os.unlink(link)
+        elif os.name == "nt":
+            subprocess.run(["cmd", "/c", "rmdir", link], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_deep_folders_links_and_why(self):
+        proj = os.path.join(self.tmp, "proj")
+        self.write("proj/top.sv", "module top; deep u_d (); ip u_ip (); vs u_v (); endmodule\n")
+        self.write("proj/a/b/c/d/e/f/deep.sv", "module deep; endmodule\n")
+        self.write("proj/.hidden/h.sv", "module h; endmodule\n")
+        self.write("proj/a/v.vs", "module vs; endmodule\n")
+        self.write("shared/core/ip.sv", "module ip; endmodule\n")
+        links = [os.path.join(proj, "a", "ip_link"), os.path.join(proj, "a", "b", "loop")]
+        have_links = self.link_dir(os.path.join(self.tmp, "shared"), links[0]) and \
+            self.link_dir(proj, links[1])
+        try:
+            d = self.build([proj, "+srcext+.vs"])
+            names = [i.type_name for i in d.units["top"].instances]
+            self.assertIn("deep", d.units)
+            self.assertIn("vs", d.units)               # +srcext+ after the folder still counts
+            if have_links:
+                self.assertIn("ip", d.units)           # followed into the linked folder
+                self.assertEqual(d.duplicates, {})     # the loop back to proj/ read nothing twice
+            self.assertEqual(names, ["deep", "ip", "vs"])
+            src = d.src
+            self.assertTrue(src.explain(os.path.join(proj, "a/b/c/d/e/f/deep.sv")).startswith("read"))
+            self.assertIn("starts with a dot", src.explain(os.path.join(proj, ".hidden/h.sv")))
+            self.assertIn("not inside any folder", src.explain(os.path.join(self.tmp, "shared/core/ip.sv"))
+                          if not have_links else "not inside any folder")
+            self.assertIn("+srcext+", parse_args([proj]).explain(os.path.join(proj, "a/v.vs")))
+        finally:
+            for l in links:
+                self.unlink_dir(l)
+
     def test_undefined_module_flagged(self):
         top = self.write("top.sv", "module top;\n  ghost u_g ();\nendmodule\n")
         d = self.build([top])
