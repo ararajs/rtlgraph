@@ -23,6 +23,9 @@ dist/
 venv/
 *.pickle
 
+# --- Local-only tools (packing for server transfer) and their output ---
+tools/
+
 # --- rtlgraph output (regenerate any time) ---
 rtlgraph_session.json
 gen/
