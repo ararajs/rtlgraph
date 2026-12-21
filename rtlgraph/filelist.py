@@ -1,11 +1,14 @@
 """Command-line / filelist (.f) handling in the style of VCS / Xcelium / Questa."""
 
+import fnmatch
 import glob
 import os
 import re
 
 SOURCE_EXT = (".sv", ".v", ".svp", ".vp", ".vg", ".vo", ".svi", ".sva")
 HEADER_EXT = (".svh", ".vh", ".h", ".inc", ".vinc")
+
+SKIP_FILE = ".rtlgraphignore"
 
 _ENV_RE = re.compile(r"\$\{(\w+)\}|\$\((\w+)\)|\$(\w+)")
 
@@ -15,6 +18,84 @@ def expand_env(s):
         name = m.group(1) or m.group(2) or m.group(3)
         return os.environ.get(name, m.group(0))
     return os.path.expanduser(_ENV_RE.sub(repl, s))
+
+
+class SkipList(object):
+    """Files, folders and modules not to read, from .rtlgraphignore files.
+
+    One entry per line, '#' starts a comment.  Written like .gitignore, relative to
+    the folder the list is in:
+        stubs/            a folder (anywhere below)
+        *_bb.v            a file name (anywhere below)
+        rtl/old/*.sv      a path from the list's folder ('**' and '*' both cross '/')
+        module:core_bb    a module name (globs allowed): not read, shown as a black box
+    """
+
+    def __init__(self):
+        self.rules = []      # (base dir, pattern, dir_only, anchored)
+        self.modules = []
+        self.files = []      # lists loaded, in order
+
+    def load(self, path):
+        path = os.path.normpath(os.path.abspath(path))
+        if path in self.files or not os.path.isfile(path):
+            return False
+        self.files.append(path)
+        base = os.path.dirname(path)
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                m = re.match(r"module\s*[: ]\s*(\S+)$", line)
+                if m:
+                    self.modules.append(m.group(1))
+                    continue
+                dir_only = line.endswith("/")
+                pat = line.rstrip("/")
+                anchored = "/" in pat or line.startswith("/")
+                if anchored:
+                    # a path pattern: absolute, relative to this list's folder ('..' allowed)
+                    full = os.path.normpath(os.path.join(base, pat.lstrip("/")))
+                    pat = os.path.normcase(full).replace("\\", "/")
+                self.rules.append((base, pat, dir_only, anchored))
+        return True
+
+    def matches(self, path, is_dir=False):
+        if not self.rules:
+            return False
+        p = os.path.normpath(os.path.abspath(path))
+        pn = os.path.normcase(p).replace("\\", "/")
+        for base, pat, dir_only, anchored in self.rules:
+            if anchored:
+                cand = pn
+                first = True
+                while True:
+                    if fnmatch.fnmatchcase(cand, pat) and not (dir_only and first and not is_dir):
+                        return True
+                    parent = cand.rsplit("/", 1)[0]
+                    if parent == cand or not parent:
+                        break
+                    cand = parent
+                    first = False
+                continue
+            try:
+                rel = os.path.relpath(p, base)
+            except ValueError:   # another drive
+                continue
+            if rel.startswith(".."):
+                continue
+            parts = rel.replace(os.sep, "/").split("/")
+            last = len(parts) - 1
+            for k, part in enumerate(parts):
+                if fnmatch.fnmatch(part, pat):
+                    if dir_only and k == last and not is_dir:
+                        continue
+                    return True
+        return False
+
+    def module_skipped(self, name):
+        return any(fnmatch.fnmatchcase(name, g) for g in self.modules)
 
 
 class SourceSet(object):
@@ -27,6 +108,8 @@ class SourceSet(object):
         self.libext = [".sv", ".v"]
         self.filelists = []
         self.headers = []      # headers found by folder scans (macro sources)
+        self.skip = SkipList()
+        self.skipped = []      # files left out because of the skip list
         self.warnings = []
 
     def add_file(self, path):
@@ -50,7 +133,17 @@ class SourceSet(object):
         """Scan a directory recursively for sources; header dirs become incdirs."""
         found = []
         for root, dirs, files in os.walk(d):
-            dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+            if SKIP_FILE in files:
+                self.skip.load(os.path.join(root, SKIP_FILE))
+            keep = []
+            for x in sorted(dirs):
+                if x.startswith("."):
+                    continue
+                if self.skip.matches(os.path.join(root, x), is_dir=True):
+                    self.skipped.append(os.path.normpath(os.path.join(root, x)) + os.sep)
+                    continue
+                keep.append(x)
+            dirs[:] = keep
             has_hdr = False
             for f in sorted(files):
                 low = f.lower()
@@ -68,6 +161,23 @@ class SourceSet(object):
         found.sort(key=lambda p: (0 if re.search(r"pkg|package", os.path.basename(p), re.I) else 1, p))
         for f in found:
             self.add_file(f)
+
+
+    def apply_skip(self):
+        """Drop skipped files (rules from lists loaded after a file was added count too)."""
+        def keep(lst):
+            out = []
+            for f in lst:
+                if self.skip.matches(f):
+                    if f not in self.skipped:
+                        self.skipped.append(f)
+                else:
+                    out.append(f)
+            return out
+        self.files = keep(self.files)
+        self.libfiles = keep(self.libfiles)
+        self.headers = keep(self.headers)
+        self._seen_set = None
 
 
 def _resolve(path, base):
@@ -99,6 +209,8 @@ def parse_args(args, base=None, src=None, depth=0):
         src = SourceSet()
     if base is None:
         base = os.getcwd()
+    if depth == 0:
+        src.skip.load(os.path.join(os.getcwd(), SKIP_FILE))
     i = 0
     n = len(args)
     while i < n:
@@ -111,7 +223,14 @@ def parse_args(args, base=None, src=None, depth=0):
                 src.warnings.append("filelist not found: %s" % nxt)
                 continue
             src.filelists.append(os.path.abspath(fl))
+            src.skip.load(os.path.join(os.path.dirname(os.path.abspath(fl)), SKIP_FILE))
             parse_args(_tokens_of_filelist(fl), os.path.dirname(os.path.abspath(fl)), src, depth + 1)
+            continue
+        if a in ("--skip", "-skip") and nxt:
+            sk = _resolve(nxt, base)
+            if not src.skip.load(sk) and sk not in src.skip.files:
+                src.warnings.append("skip list not found: %s" % nxt)
+            i += 2
             continue
         if a.startswith("+incdir+"):
             for d in a[len("+incdir+"):].split("+"):
@@ -172,14 +291,18 @@ def parse_args(args, base=None, src=None, depth=0):
                 else:
                     src.add_file(g)
         elif os.path.isdir(p):
+            src.skip.load(os.path.join(p, SKIP_FILE))
             src.add_dir(p)
         elif os.path.isfile(p):
             if p.lower().endswith(".f"):
                 src.filelists.append(os.path.abspath(p))
+                src.skip.load(os.path.join(os.path.dirname(os.path.abspath(p)), SKIP_FILE))
                 parse_args(_tokens_of_filelist(p), os.path.dirname(os.path.abspath(p)), src, depth + 1)
             else:
                 src.add_file(p)
         else:
             src.warnings.append("file not found: %s" % a)
         i += 1
+    if depth == 0:
+        src.apply_skip()
     return src

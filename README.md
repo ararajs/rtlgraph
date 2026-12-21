@@ -62,6 +62,23 @@ If the module already has an interface port, no interface is generated and the s
 
 ![Generate](docs/gen.png)
 
+## Skipping files and modules
+
+When you point rtlgraph at a whole folder, it also picks up things you don't want: testbenches, synthesis stubs, old copies. Put a `.rtlgraphignore` in the folder and list them, one per line, the same way as a `.gitignore`:
+
+```
+# not for rtlgraph
+stubs/              # a folder, anywhere below
+tb/**               # everything under tb/
+*_bb.v              # a file name, anywhere below
+rtl/old/*.sv        # a path from this file's folder
+module:vendor_*     # a module: not read, drawn as a grey black box, not reported as missing
+```
+
+The file is read automatically from the folder you run in, from any folder you give on the command line (and the folders below it), and from the folder of each filelist. `--skip FILE` adds another list in the same format. In the window, File → "Skip list…" edits it and re-reads the design. Skipped files are never opened. They're listed under "not read" in the Files tab, and in `--warnings`.
+
+The warnings always list every definition of a module, interface or package that's defined more than once, and say which copy is in use. They do the same for a macro `` `define ``d with different values in different places. To use a different copy, add the ones you don't want to `.rtlgraphignore`.
+
 ## Command line without the window
 
 Add `--headless` to any command, or set `RTLGRAPH_HEADLESS=1` once in your shell, and rtlgraph never loads Tkinter. With no other option it prints the instance tree. You don't strictly need the flag: if Tkinter is missing, or there is no display (an ssh session without X, say), rtlgraph says so and prints the tree instead of failing.

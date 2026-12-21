@@ -53,6 +53,15 @@ def _content(u):
     return len(u.instances) + len(getattr(u, "logic", ())) + len(u.typedefs)
 
 
+def _macro_text(m):
+    v = m.body.replace("\n", " ").strip()
+    if m.params is not None:
+        v = "(%s) %s" % (",".join(p[0] for p in m.params), v)
+    if not v:
+        return "empty"
+    return v if len(v) <= 24 else v[:22] + ".."
+
+
 def _describe(u):
     n = len(u.instances)
     if _content(u) == 0:
@@ -345,7 +354,7 @@ class Design(object):
             for d in self.src.libdirs:
                 for ext in self.src.libext:
                     p = os.path.normpath(os.path.join(d, name + ext))
-                    if p not in known and os.path.isfile(p):
+                    if p not in known and os.path.isfile(p) and not self.src.skip.matches(p):
                         extra.append(p)
                         known.add(p)
                         break
@@ -360,12 +369,16 @@ class Design(object):
         self.packages = {}
         self.unit_typedefs = []
         self.duplicates = {}
+        self.skipped_units = []
         W = self.warnings
         for e in self.entries:
             W.extend(e.warnings)
             self.unit_typedefs.extend(e.unit_typedefs)
             for u in e.units:
                 store = self.packages if u.kind == "package" else self.units
+                if self.src.skip.module_skipped(u.name):
+                    self.skipped_units.append(u)
+                    continue
                 old = store.get(u.name)
                 if old is None:
                     store[u.name] = u
@@ -379,9 +392,11 @@ class Design(object):
                     self.duplicates.setdefault(u.name, []).append(u)
         for name, others in self.duplicates.items():
             used = self.units.get(name) or self.packages.get(name)
-            W.append((used.file, used.line, "%s %s is defined %d times: using %s:%d (%s); also in %s" % (
-                used.kind, name, len(others) + 1, short_path(used.file), used.line, _describe(used),
-                "; ".join("%s:%d (%s)" % (short_path(o.file), o.line, _describe(o)) for o in others))))
+            W.append((used.file, used.line, "%s %s is defined %d times: using %s:%d (%s); also in %s. "
+                      "To pick another copy, add the file(s) you don't want to .rtlgraphignore" % (
+                          used.kind, name, len(others) + 1, short_path(used.file), used.line, _describe(used),
+                          "; ".join("%s:%d (%s)" % (short_path(o.file), o.line, _describe(o))
+                                    for o in others))))
 
         # macros used or tested before their `define (taken from a later file)
         seen = set()
@@ -394,11 +409,13 @@ class Design(object):
                 what = "used" if how == "use" else "tested by `ifdef"
                 W.append((f, line, "`%s %s before its `define; took the one in %s:%d" % (
                     name, what, short_path(df), dl)))
+        borrowed = set(n for e in self.entries for (n, _h, _f, _l, _df, _dl) in e.early)
         for name, defs in sorted(getattr(self, "late_conflicts", {}).items()):
-            if any(n == name for e in self.entries for (n, _h, _f, _l, _df, _dl) in e.early):
-                W.append((defs[0].file, defs[0].line, "`%s has %d different definitions; the first "
-                          "one (%s:%d) was used where a file read it early" % (
-                              name, len(defs), short_path(defs[0].file), defs[0].line)))
+            where = "; ".join("%s:%d (%s)" % (short_path(m.file), m.line, _macro_text(m)) for m in defs)
+            msg = "`%s is defined %d times with different values: %s" % (name, len(defs), where)
+            if name in borrowed:
+                msg += ". Files that used it before any `define took the first one"
+            W.append((defs[0].file, defs[0].line, msg))
 
         interfaces = set(n for n, u in self.units.items() if u.kind == "interface")
         self.parents = {}
@@ -420,13 +437,19 @@ class Design(object):
                     W.append((u.file, u.line, "package %s (imported by %s) is not defined" % (pkg, u.name)))
             for inst in u.instances:
                 self.parents.setdefault(inst.type_name, set()).add(u.name)
-                if not inst.is_gate and inst.type_name not in GATES and inst.type_name not in self.units:
+                if not inst.is_gate and inst.type_name not in GATES and inst.type_name not in self.units \
+                        and not self.src.skip.module_skipped(inst.type_name):
                     self.undefined.setdefault(inst.type_name, []).append((u.name, inst))
         for name, uses in sorted(self.undefined.items()):
             parent, inst = uses[0]
             more = "" if len(uses) == 1 else " and %d more place(s)" % (len(uses) - 1)
             W.append((inst.file, inst.line, "no definition for module %s (instance %s in %s%s)" % (
                 name, inst.name, parent, more)))
+        if self.src.skipped or self.skipped_units:
+            names = [short_path(f) + ("/" if os.path.isdir(f) else "") for f in self.src.skipped] + ["module " + u.name for u in self.skipped_units]
+            W.append((None, 0, "not read because of %s: %s" % (
+                ", ".join(short_path(f) for f in self.src.skip.files) or "the skip list",
+                ", ".join(names[:12]) + (" and %d more" % (len(names) - 12) if len(names) > 12 else ""))))
         for h in getattr(self, "lonely_headers", []):
             W.append((h, 0, "header is not `included by any file; its `defines are only used "
                             "where a macro would otherwise be undefined"))
@@ -457,7 +480,7 @@ class Design(object):
             return "gate"
         u = self.units.get(inst.type_name)
         if u is None:
-            return "unresolved"
+            return "skipped" if self.src.skip.module_skipped(inst.type_name) else "unresolved"
         return u.kind
 
     def tops(self):

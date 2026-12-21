@@ -30,6 +30,7 @@ KIND_STYLE = {
     "udp": ("#fdeee3", "#c0703a", "#7a3f15"),
     "gate": ("#fff6d6", "#b58b00", "#6e5400"),
     "unresolved": ("#f0f0f0", "#8a8a8a", "#555555"),
+    "skipped": ("#f7f7f7", "#b0b0b0", "#777777"),
     "group": ("#eef2f7", "#5b7088", "#2c3e50"),
     # internal logic
     "logic_assign": ("#f5f3ff", "#8b5cf6", "#5b21b6"),
@@ -170,6 +171,7 @@ class App(object):
         f.add_command(label="Open filelist (.f)...", command=self.open_filelist)
         f.add_command(label="Open folder...", command=self.open_folder)
         f.add_command(label="Add include dir...", command=self.add_incdir)
+        f.add_command(label="Skip list (.rtlgraphignore)...", command=self.edit_skip_list)
         f.add_separator()
         f.add_command(label="Reload", accelerator="F5", command=self.reload)
         f.add_separator()
@@ -853,10 +855,20 @@ class App(object):
         for e in d.entries:
             tv.insert("", "end", iid="f:" + e.path, text=os.path.basename(e.path),
                       values=(", ".join(u.name for u in e.units)[:60], "%.0f" % (e.seconds * 1000)))
+        skipped = list(d.src.skipped)
+        if skipped or d.skipped_units:
+            node = tv.insert("", "end", iid="skipped", text="not read (skip list): %d" % (
+                len(skipped) + len(d.skipped_units)), values=("", ""), tags=("unres",))
+            for k, f in enumerate(skipped[:2000]):
+                tv.insert(node, "end", iid="s%d" % k, text=short_path(f), values=("", ""))
+            for k, u in enumerate(d.skipped_units[:2000]):
+                tv.insert(node, "end", iid="su%d" % k, text="module " + u.name,
+                          values=(short_path(u.file), ""))
+        tv.tag_configure("unres", foreground="#888888")
         wv = self.warns
         wv.delete(*wv.get_children())
         for i, (f, line, msg) in enumerate(d.warnings[:3000]):
-            where = "%s:%d" % (os.path.basename(f), line) if f else "-"
+            where = (("%s:%d" % (os.path.basename(f), line)) if line else os.path.basename(f)) if f else "-"
             wv.insert("", "end", iid="w%d" % i, text=where, values=(msg,))
         self.warn_list = d.warnings
         self.left.tab(3, text="Files (%d \u26a0)" % len(d.warnings) if d.warnings else "Files")
@@ -1234,7 +1246,7 @@ class App(object):
             fill, line, tcol = KIND_STYLE.get(b.kind, KIND_STYLE["module"])
             if b.group:
                 fill, line, tcol = KIND_STYLE["group"]
-            dash = (4, 3) if b.kind == "unresolved" else None
+            dash = (4, 3) if b.kind in ("unresolved", "skipped") else None
             cond = b.inst.cond
             tags = ("box", "b%d" % b.idx)
             if b.logic is not None:
@@ -2108,6 +2120,41 @@ class App(object):
         if self.design is None:
             return []
         return ["+incdir+" + d for d in self.design.src.incdirs]
+
+    def edit_skip_list(self):
+        """Edit the .rtlgraphignore that applies here, then re-read the sources."""
+        from .filelist import SKIP_FILE, SkipList
+        cands = list(self.design.src.skip.files) if self.design is not None else []
+        path = cands[0] if cands else os.path.join(os.getcwd(), SKIP_FILE)
+        win = tk.Toplevel(self.root)
+        win.title("Skip list - " + short_path(path))
+        win.transient(self.root)
+        win.geometry("560x420")
+        ttk.Label(win, padding=(8, 6), wraplength=540, justify="left", text=(
+            "Files, folders and modules rtlgraph should not read, one per line, like .gitignore "
+            "and relative to this file's folder:\n"
+            "    stubs/      tb/**      *_bb.v      module:vendor_*\n"
+            "Saving re-reads the design. Lines starting with # are comments.")).pack(fill="x")
+        if len(cands) > 1:
+            ttk.Label(win, padding=(8, 0), foreground="#666", text="Also in use: " + ", ".join(
+                short_path(c) for c in cands[1:])).pack(fill="x")
+        txt = tk.Text(win, font=(self.fonts.mono, 10), undo=True)
+        txt.pack(fill="both", expand=True, padx=8, pady=4)
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                txt.insert("1.0", f.read())
+
+        def save():
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(txt.get("1.0", "end-1c").rstrip("\n") + "\n")
+            win.destroy()
+            self.set_status("Saved %s; re-reading the design" % short_path(path))
+            if self.design is not None:
+                self.load(self.args)
+        bar = ttk.Frame(win, padding=(8, 4))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Save and re-read", command=save).pack(side="right")
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right", padx=4)
 
     def add_incdir(self):
         p = filedialog.askdirectory(title="Add include directory")

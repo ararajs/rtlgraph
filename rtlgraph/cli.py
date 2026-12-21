@@ -143,9 +143,14 @@ def main(argv=None):
     ap.add_argument("--prefix", help="name prefix for generated code (default: module name)")
     ap.add_argument("--out", default=".", help="output folder for --gen (default .)")
     ap.add_argument("--warnings", action="store_true", help="print parser warnings")
+    ap.add_argument("--skip", action="append", default=[], metavar="FILE",
+                    help="extra skip list (same format as .rtlgraphignore, which is read "
+                         "automatically from the current folder and from scanned folders)")
     ap.add_argument("--no-cache", action="store_true",
                     help="do not read/write the parse cache in ~/.cache/rtlgraph")
     opts, rest = ap.parse_known_args(argv)
+    for sk in opts.skip:            # handed on to the source parser
+        rest += ["--skip", sk]
 
     headless = opts.headless or os.environ.get("RTLGRAPH_HEADLESS", "") not in ("", "0")
     batch = opts.tree is not None or opts.ports or opts.defines or opts.gen or opts.detail
@@ -189,7 +194,8 @@ def main(argv=None):
         "" if opts.warnings or not d.warnings else " (--warnings to list them)"))
     if opts.warnings:
         for f, line, msg in d.warnings:
-            sys.stderr.write("  %s:%d: %s\n" % (short_path(f) if f else "-", line, msg))
+            where = ("%s:%d: " % (short_path(f), line) if line else "%s: " % short_path(f)) if f else ""
+            sys.stderr.write("  %s%s\n" % (where, msg))
     rc = 0
     if opts.tree is not None:
         tops = [opts.tree] if opts.tree else [u.name for u in d.tops()]

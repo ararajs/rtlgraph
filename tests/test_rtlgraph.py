@@ -369,6 +369,37 @@ class OrderTests(unittest.TestCase):
         self.assertEqual([i.name for i in d.units["core"].instances], ["u_a"])
         self.assertTrue(any("defined 2 times" in w[2] for w in d.warnings))
 
+    def test_skip_list(self):
+        self.write("rtl/core.sv", "module core;\n  leaf u_a ();\n  vendor_ram u_ram ();\nendmodule\n"
+                                  "module leaf; endmodule\n")
+        self.write("rtl/core_old.sv", "module core;\n  leaf u_old ();\nendmodule\n")
+        self.write("stubs/core_bb.sv", "module core; endmodule\n")
+        self.write("tb/sub/tb.sv", "module tb; core dut (); endmodule\n")
+        d = self.build([self.tmp])
+        self.assertTrue(any("defined 3 times" in w[2] for w in d.warnings))
+        self.write(".rtlgraphignore", "# comment\nstubs/\ntb/\n*_old.sv   # trailing comment\nmodule:vendor_*\n")
+        d = self.build([self.tmp])
+        self.assertEqual(sorted(os.path.basename(f) for f in d.src.files), ["core.sv"])
+        self.assertEqual(d.duplicates, {})
+        self.assertEqual(d.undefined, {})                     # vendor_ram skipped on purpose
+        ram = [i for i in d.units["core"].instances if i.name == "u_ram"][0]
+        self.assertEqual(d.inst_kind(ram), "skipped")
+        self.assertTrue(any("not read because of" in w[2] for w in d.warnings))
+
+    def test_skip_option_and_anchored_paths(self):
+        a = self.write("rtl/a.sv", "module a; endmodule\n")
+        self.write("rtl/old/a.sv", "module a; endmodule\n")
+        lst = self.write("lists/my.skip", "../rtl/old/*.sv\n")
+        d = self.build([os.path.join(self.tmp, "rtl"), "--skip", lst])
+        self.assertEqual([os.path.normcase(f) for f in d.src.files], [os.path.normcase(os.path.normpath(a))])
+
+    def test_macro_redefined_warning(self):
+        self.write("inc/a.svh", "`define W 8\n")
+        self.write("inc/b.svh", "`define W 16\n")
+        self.write("w.sv", "module w (input logic [`W-1:0] d); endmodule\n")
+        d = self.build([self.tmp])
+        self.assertTrue(any("`W is defined 2 times with different values" in w[2] for w in d.warnings))
+
     def test_undefined_module_flagged(self):
         top = self.write("top.sv", "module top;\n  ghost u_g ();\nendmodule\n")
         d = self.build([top])
