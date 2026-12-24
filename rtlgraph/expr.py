@@ -49,8 +49,19 @@ _FUNCS = {
 }
 
 
+class Env(dict):
+    """Names and their values, plus ``package(name)``: the constants of a package, for
+    names written as pkg::NAME."""
+    __slots__ = ("package",)
+
+    def __init__(self, package=None):
+        dict.__init__(self)
+        self.package = package
+
+
 def evaluate(text, env):
-    """Evaluate an SV constant expression.  ``env`` maps names to values.
+    """Evaluate an SV constant expression.  ``env`` maps names to values (an ``Env`` also
+    knows about pkg::NAME).
     Returns an int (or float) or None when it can't be worked out."""
     if text is None:
         return None
@@ -66,7 +77,11 @@ def evaluate(text, env):
         return _eval_ternary(toks, env)
     parts = []
     scope = {"__builtins__": {}}
-    for k, s, _l in toks:
+    skip = 0
+    for i, (k, s, _l) in enumerate(toks):
+        if skip:
+            skip -= 1
+            continue
         if k == "num":
             try:
                 parts.append(repr(num_value(s)))
@@ -75,10 +90,15 @@ def evaluate(text, env):
         elif k == "id":
             if s.startswith("`"):
                 return None
-            name = s.split("::")[-1]
-            if name not in env:
+            names = env
+            if i + 2 < len(toks) and toks[i + 1][1] == "::" and toks[i + 2][0] == "id":
+                package = getattr(env, "package", None)
+                names = package(s) if package else {}
+                s = toks[i + 2][1]
+                skip = 2
+            if s not in names:
                 return None
-            v = env[name]
+            v = names[s]
             if not isinstance(v, (int, float)):
                 return None
             parts.append(repr(v))
@@ -90,11 +110,6 @@ def evaluate(text, env):
             scope[fname] = f
             parts.append(fname)
         elif k == "op":
-            if s == "::":
-                # pkg::NAME -> keep only NAME (already handled by id), drop pkg
-                if parts:
-                    parts.pop()
-                continue
             py = _PY_OPS.get(s)
             if py is None:
                 return None

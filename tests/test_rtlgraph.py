@@ -295,6 +295,55 @@ class FilelistPathTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(src.files[0]), src.files[0])
 
 
+class PackageConstantTests(unittest.TestCase):
+    """Widths written with pkg::NAME, without importing the package."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        with open(os.path.join(self.tmp, "t.sv"), "w") as f:
+            f.write("""
+module top (input logic [cfg_pkg::W-1:0] a, input logic [cfg_pkg::SUM-1:0] s,
+            input cfg_pkg::word_t w, input logic [cfg_pkg::B:0] e, input logic [no_pkg::W-1:0] n,
+            input logic [cfg_pkg::MISSING-1:0] m);
+  localparam int P = cfg_pkg::W > 4 ? cfg_pkg::W * 2 : 1;
+  sub #(.N(cfg_pkg::W + 1)) u_sub (.d());
+endmodule
+module sub #(parameter int N = 1) (input logic [N-1:0] d); endmodule
+package cfg_pkg;
+  import mid_pkg::*;
+  parameter int W = base_pkg::BYTES * 8;
+  parameter int SUM = cfg_pkg::W + MID;
+  typedef enum logic [1:0] { A, B = 2 } e_t;
+  typedef logic [base_pkg::BYTES-1:0] word_t;
+endpackage
+package mid_pkg; import base_pkg::*; import other_pkg::*; parameter int MID = BYTES + OTHER; endpackage
+package other_pkg; import base_pkg::*; parameter int OTHER = BYTES; endpackage
+package base_pkg; parameter int BYTES = 4; endpackage
+package loop_a; parameter int X = loop_b::Y; endpackage
+package loop_b; parameter int Y = loop_a::X; endpackage
+""")
+        self.d = Design(parse_args([os.path.join(self.tmp, "t.sv")]))
+        self.d.build()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_widths(self):
+        u = self.d.units["top"]
+        env = self.d.param_env(u)
+        got = [self.d.port_width(u, p, env) for p in u.ports]
+        self.assertEqual(got, [32, 40, 4, 3, None, None])
+        self.assertEqual(env["P"], 64)
+
+    def test_instance_override(self):
+        u = self.d.units["top"]
+        _, _, pins = instance_pins(self.d, u.instances[0], self.d.param_env(u))
+        self.assertEqual(pins[0].width, 33)
+
+    def test_packages_in_a_loop(self):
+        self.assertNotIn("X", self.d.package_env("loop_a"))
+
+
 class GeneratorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

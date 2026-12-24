@@ -1769,7 +1769,7 @@ class App(object):
             self._fill_ports_from_pins(box.unit, box.pins, with_net=True)
             if u is not None:
                 parent = self.current_unit()
-                penv = d.param_env(parent) if parent is not None else {}
+                penv = d.param_env(parent) if parent is not None else None
                 self._fill_params(u, inst.params, penv)
             elif inst.params:
                 for i, (n, v) in enumerate(inst.params):

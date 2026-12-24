@@ -8,7 +8,7 @@ import time
 import traceback
 
 from . import __version__
-from .expr import dim_size, evaluate
+from .expr import Env, dim_size, evaluate
 from .filelist import SourceSet
 from .lexer import lex, lex_file
 from .parser import CONFIG_ONLY, GATES, KEYWORDS, parse_tokens
@@ -225,6 +225,7 @@ class Design(object):
         self.duplicates = {}
         self.undefined = {}       # module name -> [(parent, instance)] with no definition
         self.late = {}            # macro name -> Macro defined somewhere in the design
+        self._pkg_envs = {}       # package name -> its constants, worked out when needed
         self.stats = {}
 
     # -- disk cache ---------------------------------------------------------------
@@ -491,6 +492,7 @@ class Design(object):
 
     # -- linking ---------------------------------------------------------------
     def link(self):
+        self._pkg_envs = {}
         self.units = {}
         self.packages = {}
         self.unit_typedefs = []
@@ -742,17 +744,18 @@ class Design(object):
                     return t
         return None
 
-    def package_env(self, pkg_name, _seen=None):
+    def package_env(self, pkg_name):
+        """Constants of a package: parameters, enum items, and what it imports."""
+        env = self._pkg_envs.get(pkg_name)
+        if env is not None:
+            return env
         pu = self.packages.get(pkg_name)
-        env = {}
         if pu is None:
-            return env
-        _seen = _seen or set()
-        if pkg_name in _seen:
-            return env
-        _seen.add(pkg_name)
+            return {}
+        self._pkg_envs[pkg_name] = {}        # packages that use each other end here
+        env = Env(lambda name: env if name == pkg_name else self.package_env(name))
         for imp in pu.imports:
-            env.update(self.package_env(imp, _seen))
+            env.update(self.package_env(imp))
         for p in pu.params:
             v = evaluate(p.value, env)
             if v is not None:
@@ -768,11 +771,12 @@ class Design(object):
                         nxt = vv if vv is not None else nxt
                     env[nm.strip()] = nxt
                     nxt = (nxt or 0) + 1
+        self._pkg_envs[pkg_name] = env
         return env
 
     def param_env(self, unit, overrides=None, parent_env=None):
         """Evaluate a unit's parameters; ``overrides`` are an instance's #( )."""
-        env = {}
+        env = Env(self.package_env)
         for imp in unit.imports:
             env.update(self.package_env(imp))
         over = {}
@@ -793,7 +797,7 @@ class Design(object):
                 env["__type__" + p.name] = text
                 continue
             if p.name in over and not p.local:
-                v = evaluate(text, parent_env or {})
+                v = evaluate(text, Env(self.package_env) if parent_env is None else parent_env)
                 if v is None:
                     v = evaluate(text, env)
             else:
@@ -839,7 +843,7 @@ class Design(object):
         u = self.units.get(td.scope)
         if u is not None:
             return self.param_env(u), u
-        return {}, None
+        return Env(self.package_env), None
 
     def typedef_width(self, td, depth=0):
         env, scope_unit = self.typedef_env(td)
