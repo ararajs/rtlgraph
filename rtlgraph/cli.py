@@ -17,6 +17,7 @@ import os
 import sys
 
 from . import GuiUnavailable, __version__
+from .expr import show
 from .filelist import parse_args
 from .generate import GENERATORS, Generator
 from .project import Design, clear_disk_cache, default_cache_dir
@@ -55,7 +56,7 @@ def _print_ports(d, name, out=sys.stdout):
     out.write("%s %s  (%s:%d)\n" % (u.kind, u.name, u.file, u.line))
     for p in u.params:
         out.write("  %-10s %-20s = %s%s\n" % (p.kind, p.name, p.value,
-                                              ("   -> %s" % env[p.name]) if p.name in env else ""))
+                                              ("   -> %s" % show(env[p.name])) if p.name in env else ""))
     for p in u.ports:
         w = d.port_width(u, p, env)
         out.write("  %-9s %-28s %-24s %s%s\n" % (

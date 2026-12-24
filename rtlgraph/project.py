@@ -8,7 +8,7 @@ import time
 import traceback
 
 from . import __version__
-from .expr import Env, dim_size, evaluate
+from .expr import Env, dim_size, evaluate, typed
 from .filelist import SourceSet
 from .lexer import lex, lex_file
 from .parser import CONFIG_ONLY, GATES, KEYWORDS, parse_tokens
@@ -757,7 +757,7 @@ class Design(object):
         for imp in pu.imports:
             env.update(self.package_env(imp))
         for p in pu.params:
-            v = evaluate(p.value, env)
+            v = typed(evaluate(p.value, env), p.dtype)
             if v is not None:
                 env[p.name] = v
         # enum items are constants too
@@ -802,6 +802,7 @@ class Design(object):
                     v = evaluate(text, env)
             else:
                 v = evaluate(text, env)
+            v = typed(v, p.dtype)
             if v is not None:
                 env[p.name] = v
         return env

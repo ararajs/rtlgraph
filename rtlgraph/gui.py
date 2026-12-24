@@ -15,6 +15,7 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 from . import __version__
+from .expr import show
 from .filelist import parse_args
 from .generate import GENERATORS, Generator
 from .project import Design, default_cache_dir
@@ -1918,7 +1919,7 @@ class App(object):
         for p in u.params:
             val = omap.get(p.name, p.value)
             tags = ("local",) if p.local else (("over",) if p.name in over else ())
-            ev = env.get(p.name, "")
+            ev = show(env[p.name]) if p.name in env else ""
             self.params.insert("", "end", text=p.name,
                                values=("type" if p.is_type else p.kind, p.dtype, val, ev), tags=tags)
 

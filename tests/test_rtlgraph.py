@@ -11,7 +11,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
-from rtlgraph.expr import evaluate, dim_size  # noqa: E402
+from rtlgraph.expr import dim_size, evaluate, show, to_int, typed  # noqa: E402
 from rtlgraph.filelist import parse_args  # noqa: E402
 from rtlgraph.generate import GENERATORS, Generator  # noqa: E402
 from rtlgraph.lexer import lex  # noqa: E402
@@ -210,6 +210,28 @@ class ExprTests(unittest.TestCase):
         self.assertEqual(dim_size("[0:D-1]", env), 32)
         self.assertEqual(dim_size("[3]", env), 3)
         self.assertIsNone(evaluate("X+1", env))
+
+    def test_systemverilog_arithmetic(self):
+        env = {"W": 8, "NEG": -3, "R": 4.0, "EN": 0}
+        for text, want in (
+                ("7/2", 3), ("-7/2", -3), ("7/-2", -3), ("-7%3", -1), ("7%-3", 1), ("10/4.0", 2.5), ("10/R", 2.5),
+                ("-2**2", 4), ("NEG**2", 9), ("2**-1", 0), ("2.0**-1", 0.5), ("2**3**2", 64),
+                ("!EN == 1", 1), ("6 & 3 == 3", 0), ("1 | 2 == 3", 1), ("3 && 5", 1), ("1 << 2 + 1", 8), ("5 > 3 > 2", 0),
+                ("(EN ? W : 1) - 1", 0), ("EN ? 1 : W > 4 ? 2 : 3", 2), ("1 ? W : NOPE", 8),
+                ("0 && NOPE", 0), ("1 || NOPE", 1), ("~|EN", 1), ("$clog2(W) + $clog2(9)", 7),
+                ("1/0", None), ("1.0/0", None), ("NOPE && 1", None), ("5.5 % 2", None), ("(1", None), ("1 2", None),
+                ("2**2000000", None)):
+            got = evaluate(text, env)
+            self.assertEqual((got, type(got)), (want, type(want)), text)
+
+    def test_reals_become_integers(self):
+        env = {"R": 7.6}
+        for dim, want in (("[R-1:0]", 8), ("[7.4999999999:0]", 8), ("[2.5:0]", 4), ("[7.9999999999-1:0]", 8),
+                          ("[1 ? 7 : 3 : 0]", 8), ("[(0 ? 7 : 3):0]", 4), ("[$]", None), ("[]", None)):
+            self.assertEqual(dim_size(dim, env), want, dim)
+        self.assertEqual([to_int(v) for v in (0.5, -0.5, 1.4, -1.6, 0.49999999999999994)], [1, -1, 1, -2, 0])
+        self.assertEqual([typed(2.5, "int"), typed(2, "real"), typed(2.5, "")], [3, 2.0, 2.5])
+        self.assertEqual([show(0.1 + 0.2), show(4.0), show(7), show(2e-9)], ["0.3", "4.0", "7", "2e-09"])
 
     def test_nets(self):
         self.assertEqual(nets_of("{a, b[W-1:0], 2'b01}"), frozenset(("a", "b")))
