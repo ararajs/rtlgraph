@@ -1,0 +1,62 @@
+# Publishes a release for each version tag: push a tag such as v0.2.9 and this tests it,
+# packs the tar.gz and zip, and puts them on a release.  The notes are the message of the
+# tagged commit, without its first line.
+#
+# A push to main that changes this file publishes the newest tag if it has no release yet.
+name: release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths: [".github/workflows/release.yml"]   # GitHub ignores paths for tags
+
+permissions:
+  contents: write
+
+concurrency: release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Pick the tag
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then tag=$GITHUB_REF_NAME
+          else tag=$(git tag --list 'v*' --sort=-v:refname | head -1); fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "VER=${tag#v}" >> "$GITHUB_ENV"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "$tag already has a release"
+            echo "SKIP=1" >> "$GITHUB_ENV"
+          fi
+      - name: Pack
+        if: env.SKIP != '1'
+        run: |
+          for f in tar.gz zip; do
+            git archive --prefix="rtlgraph-$VER/" -o "rtlgraph-$VER.$f" "$TAG" -- . ':(exclude).git*'
+          done
+          git log -1 --format=%b "$TAG" | python3 -c '
+          import re, sys
+          print(re.sub(r"(?<!\n)\n(?!\n|- ) *", " ", sys.stdin.read().strip()))' > notes.md
+          printf '\nDownload rtlgraph-%s.tar.gz or .zip and run python3 rtlgraph-%s/run_rtlgraph.py. The faster Rust version is at https://github.com/ararajs/rtlgraph_rust\n' "$VER" "$VER" >> notes.md
+          cat notes.md
+      - name: Test the packed copy
+        if: env.SKIP != '1'
+        run: |
+          mkdir unpacked
+          tar xzf "rtlgraph-$VER.tar.gz" -C unpacked
+          cd "unpacked/rtlgraph-$VER"
+          test -s LICENSE
+          python3 -c "import rtlgraph; assert rtlgraph.__version__ == '$VER', rtlgraph.__version__"
+          python3 -m unittest discover -s tests
+          python3 run_rtlgraph.py -f examples/files.f --tree | grep "u_fifo : sync_fifo"
+      - name: Publish
+        if: env.SKIP != '1'
+        run: gh release create "$TAG" --verify-tag --title "rtlgraph $VER" --notes-file notes.md "rtlgraph-$VER.tar.gz" "rtlgraph-$VER.zip"
