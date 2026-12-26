@@ -132,3 +132,7 @@ python -m unittest discover -s tests
 ```
 
 The example design used in the screenshots is in `examples/`, and `tests/data/tricky.sv` collects the awkward cases.
+
+## License
+
+[MIT](LICENSE). Copyright (c) 2026 Aravind (ararajs).
