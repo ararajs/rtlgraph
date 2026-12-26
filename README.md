@@ -135,4 +135,4 @@ The example design used in the screenshots is in `examples/`, and `tests/data/tr
 
 ## License
 
-[MIT](LICENSE). Copyright (c) 2026 Aravind (ararajs).
+[MIT](LICENSE). Copyright (c) 2026 Aravind Raj Swaminathan (ararajs).
