@@ -102,6 +102,10 @@ class Preprocessor(object):
     (single compilation unit semantics, like most simulators)."""
 
     MAX_DEPTH = 64
+    # Characters one macro use may expand to, nested uses included.  A macro that ends up in
+    # its own arguments can double at every level, which the depth limit alone does not stop.
+    # Every use counts 20 on top of its text, so that many tiny ones stop soon as well.
+    MAX_TEXT = 2000000
 
     def __init__(self, macros, forced, incdirs, include_cache, late=None):
         self.macros = macros
@@ -324,6 +328,8 @@ class Preprocessor(object):
         self.ctx_ids = {}
         self.conds = []  # [parent_active, active, taken, label, prev_labels]
         self.cur_file = path
+        self.expanded = 0
+        self.too_deep = False
         self.cond_label = ""
         self.active = True
         self.cur_ctx = self._ctx()
@@ -436,8 +442,13 @@ class Preprocessor(object):
                     continue
                 depth = self.stack[-1][5] + 1 if self.stack else 1
                 if depth > self.MAX_DEPTH:
-                    res.warnings.append((self.cur_file, line, "macro recursion too deep at `%s" % name))
+                    if not self.too_deep:   # once per macro use
+                        self.too_deep = True
+                        res.warnings.append((self.cur_file, line, "macro recursion too deep at `%s" % name))
                     continue
+                if depth == 1:
+                    self.expanded = 0
+                    self.too_deep = False
                 args = []
                 if mac.params is not None:
                     args, putback = self._read_macro_args()
@@ -447,6 +458,12 @@ class Preprocessor(object):
                             # not a call: put the token back
                             self.stack.append([[putback], 0, self.cur_file, None, False, depth - 1])
                 text = substitute_body(mac.body, mac.params, args)
+                before = self.expanded
+                self.expanded += len(mac.body if mac.params is None else text) + 20
+                if self.expanded > self.MAX_TEXT:
+                    if before <= self.MAX_TEXT:
+                        res.warnings.append((self.cur_file, line, "macro text too long at `%s, the rest is left out" % name))
+                    continue
                 body_toks = lex(text)
                 if body_toks:
                     self.stack.append([body_toks, 0, self.cur_file, line, False, depth])

@@ -541,6 +541,22 @@ class OrderTests(unittest.TestCase):
         d = self.build([os.path.join(self.tmp, "rtl"), "--skip", lst])
         self.assertEqual([os.path.normcase(f) for f in d.src.files], [os.path.normcase(os.path.normpath(a))])
 
+    def test_runaway_macros_stop(self):
+        # Each level doubles the text.  The first is a call without its closing bracket, whose
+        # arguments run on into the next call.
+        for text in ("`define M(t, n=x) t u_``n (.a(n))u_``n (.a(n));\n`M(cell, ;\n"
+                     "`M(cell, module top (input logic a);\nendmodule\n",
+                     "`define A `A `A ;\nmodule m; `A endmodule\n",
+                     "`define P(x) `P(x``x)\nmodule m; `P(ab) endmodule\n"):
+            d = self.build([self.write("runaway.sv", text)])
+            self.assertEqual(sum("macro text too long" in w[2] for w in d.warnings), 1, text)
+            self.assertLess(len(d.warnings), 5, text)
+
+    def test_large_nested_macro_is_kept(self):
+        d = self.build([self.write("big.sv", "`define W(x) x x x x x x x x x x\nmodule m;\n"
+                                   "`W(`W(`W(`W(wire w;))))\nendmodule\n")])
+        self.assertEqual(d.warnings, [])
+
     def test_macro_redefined_warning(self):
         self.write("inc/a.svh", "`define W 8\n")
         self.write("inc/b.svh", "`define W 16\n")
